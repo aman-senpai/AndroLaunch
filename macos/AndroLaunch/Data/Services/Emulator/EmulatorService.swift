@@ -316,7 +316,6 @@ final class EmulatorService: EmulatorServiceProtocol {
     }
 
     private func updateAVDConfig(avdName: String, options: AVDOptions, avdPath: String) {
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser
         let avdDirName = avdName.replacingOccurrences(of: " ", with: "_") + ".avd"
         let configPath = URL(fileURLWithPath: avdPath).appendingPathComponent(
             "\(avdDirName)/config.ini")
@@ -778,20 +777,25 @@ final class EmulatorService: EmulatorServiceProtocol {
     }
 
     func stopEmulator(toolsPath: String, avdName: String) {
-        let sdkRoot = getSDKRoot(from: toolsPath)
-
         // Find serial for this AVD
         detectRunningAVDs(toolsPath: toolsPath, avds: []) { runningAVDs in
             if let serial = runningAVDs.first(where: { $0.name == avdName })?.serial {
-                let adbPath = self.getAdbPath(sdkRoot: sdkRoot)
-                print(
-                    "[EmulatorService] stopEmulator: killing \(serial) (\(avdName)) using \(adbPath)"
-                )
-                self.executeCommand(executable: adbPath, arguments: ["-s", serial, "emu", "kill"]) {
-                    success, _, _ in
-                    print("[EmulatorService] stopEmulator completed: \(success)")
-                    self.runningEmulatorProcesses.removeValue(forKey: avdName)
-                    self.listAVDs(toolsPath: toolsPath)
+                print("[EmulatorService] stopEmulator: killing \(serial) (\(avdName))")
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let killed: Bool
+                    do {
+                        _ = try AdbBridge.shared.deviceServiceSynchronously(
+                            serial: serial, service: "emu:kill", timeout: 10)
+                        killed = true
+                    } catch {
+                        print("[EmulatorService] stopEmulator failed: \(error)")
+                        killed = false
+                    }
+                    DispatchQueue.main.async {
+                        print("[EmulatorService] stopEmulator completed: \(killed)")
+                        self.runningEmulatorProcesses.removeValue(forKey: avdName)
+                        self.listAVDs(toolsPath: toolsPath)
+                    }
                 }
             } else {
                 print(
@@ -811,11 +815,10 @@ final class EmulatorService: EmulatorServiceProtocol {
     private func detectRunningAVDs(
         toolsPath: String, avds: [AVD], completion: @escaping ([AVD]) -> Void
     ) {
-        let sdkRoot = getSDKRoot(from: toolsPath)
-        let adbPath = getAdbPath(sdkRoot: sdkRoot)
-
-        executeCommand(executable: adbPath, arguments: ["devices"]) { success, output, _ in
-            guard success, let output = output else {
+        // Use the in-process adb server: the emulator inventory must not spawn
+        // an adb executable (which would start a second server on 5037).
+        AdbBridge.shared.devices { result in
+            guard case .success(let output) = result else {
                 completion(avds)
                 return
             }
@@ -834,92 +837,79 @@ final class EmulatorService: EmulatorServiceProtocol {
                 return
             }
 
-            var updatedAVDs = avds
-            if updatedAVDs.isEmpty {
-                // If avds is empty, we are just looking for running ones (for stopEmulator)
-                // We'll create dummy AVD objects with names
-            }
-
-            let group = DispatchGroup()
-            var runningMap = [String: String]()  // Name: Serial
-
-            for serial in serials {
-                group.enter()
-                self.executeCommand(
-                    executable: adbPath,
-                    arguments: ["-s", serial, "shell", "getprop", "ro.boot.qemu.avd_name"]
-                ) { success, output, _ in
-                    if success, let name = output?.trimmingCharacters(in: .whitespacesAndNewlines),
-                        !name.isEmpty
-                    {
-                        print(
-                            "[EmulatorService] Found running AVD name (getprop): \(name) for \(serial)"
-                        )
+            DispatchQueue.global(qos: .utility).async {
+                var runningMap = [String: String]()  // Name: Serial
+                for serial in serials {
+                    if let name = Self.avdName(for: serial), !name.isEmpty {
                         runningMap[name] = serial
-                        group.leave()
+                    }
+                }
+
+                DispatchQueue.main.async {
+                    var updatedAVDs = avds
+                    if updatedAVDs.isEmpty {
+                        let result = runningMap.map { (name, serial) in
+                            AVD(
+                                name: name, device: nil, path: nil, target: nil, isRunning: true,
+                                isStarting: false, serial: serial)
+                        }
+                        completion(result)
                     } else {
-                        // Method 2: Fallback to adb emu avd name (Reliable but slower)
-                        self.executeCommand(
-                            executable: adbPath, arguments: ["-s", serial, "emu", "avd", "name"]
-                        ) { success2, output2, _ in
-                            if success2,
-                                var name = output2?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                !name.isEmpty
-                            {
-                                // Clean up "OK" suffix from telnet
-                                if name.hasSuffix("OK") {
-                                    name = name.replacingOccurrences(of: "OK", with: "")
-                                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                                }
-                                print(
-                                    "[EmulatorService] Found running AVD name (emu): \(name) for \(serial)"
-                                )
-                                runningMap[name] = serial
+                        for i in 0..<updatedAVDs.count {
+                            let avdName = updatedAVDs[i].name
+
+                            // Robust matching: case-insensitive, normalize underscores to spaces
+                            let match = runningMap.first { (foundName, _) in
+                                let n1 = avdName.lowercased().replacingOccurrences(
+                                    of: " ", with: "_")
+                                let n2 = foundName.lowercased().replacingOccurrences(
+                                    of: " ", with: "_")
+                                return n1 == n2 || foundName.lowercased() == avdName.lowercased()
+                                    || foundName.lowercased().contains(avdName.lowercased())
+                                    || avdName.lowercased().contains(foundName.lowercased())
                             }
-                            group.leave()
-                        }
-                    }
-                }
-            }
 
-            group.notify(queue: .main) {
-                if !runningMap.isEmpty {
-                    // print("[EmulatorService] runningMap found: \(runningMap)")
-                }
-                if updatedAVDs.isEmpty {
-                    let result = runningMap.map { (name, serial) in
-                        AVD(
-                            name: name, device: nil, path: nil, target: nil, isRunning: true,
-                            isStarting: false, serial: serial)
-                    }
-                    completion(result)
-                } else {
-                    for i in 0..<updatedAVDs.count {
-                        let avdName = updatedAVDs[i].name
-
-                        // Robust matching: case-insensitive, normalize underscores to spaces
-                        let match = runningMap.first { (foundName, serial) in
-                            let n1 = avdName.lowercased().replacingOccurrences(of: " ", with: "_")
-                            let n2 = foundName.lowercased().replacingOccurrences(of: " ", with: "_")
-                            return n1 == n2 || foundName.lowercased() == avdName.lowercased()
-                                || foundName.lowercased().contains(avdName.lowercased())
-                                || avdName.lowercased().contains(foundName.lowercased())
+                            if let found = match {
+                                updatedAVDs[i].isRunning = true
+                                updatedAVDs[i].serial = found.value
+                                self.startingAVDs.remove(avdName)
+                            } else if self.startingAVDs.contains(avdName) {
+                                updatedAVDs[i].isStarting = true
+                            }
                         }
-
-                        if let found = match {
-                            // print("[EmulatorService] Matched \(avdName) to serial \(found.value)")
-                            updatedAVDs[i].isRunning = true
-                            updatedAVDs[i].serial = found.value
-                            self.startingAVDs.remove(avdName)
-                        } else if self.startingAVDs.contains(avdName) {
-                            // print("[EmulatorService] \(avdName) is still starting...")
-                            updatedAVDs[i].isStarting = true
-                        }
+                        completion(updatedAVDs)
                     }
-                    completion(updatedAVDs)
                 }
             }
         }
+    }
+
+    /// Resolves one running emulator's AVD name, preferring the boot property
+    /// and falling back to the emulator console (`emu avd name`).
+    private static func avdName(for serial: String) -> String? {
+        if let output = try? AdbBridge.shared.shellOutputSynchronously(
+            serial: serial, command: "getprop ro.boot.qemu.avd_name", timeout: 10),
+            output.status == 0
+        {
+            let name = output.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                print(
+                    "[EmulatorService] Found running AVD name (getprop): \(name) for \(serial)")
+                return name
+            }
+        }
+
+        guard let data = try? AdbBridge.shared.deviceServiceSynchronously(
+            serial: serial, service: "emu:avd:name", timeout: 10)
+        else { return nil }
+        var name = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // The console answers "OK" on its own line; strip it and its newlines.
+        name = name.replacingOccurrences(of: "OK", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        print("[EmulatorService] Found running AVD name (emu): \(name) for \(serial)")
+        return name
     }
 
     // MARK: - Private Helpers
@@ -1381,35 +1371,6 @@ final class EmulatorService: EmulatorServiceProtocol {
 
         // 3. Fallback: hope emulator is in PATH
         return "emulator"
-    }
-
-    private func getAdbPath(sdkRoot: String) -> String {
-        let fm = FileManager.default
-
-        // 1. Try SDK platform-tools
-        let sdkAdb = (sdkRoot as NSString).appendingPathComponent("platform-tools/adb")
-        if fm.fileExists(atPath: sdkAdb) {
-            return sdkAdb
-        }
-
-        // 2. Try common system paths
-        let systemPaths = [
-            "/usr/local/bin/adb",
-            "/opt/homebrew/bin/adb",
-            "/usr/bin/adb",
-            "/Library/Android/sdk/platform-tools/adb",
-            "\(NSHomeDirectory())/Library/Android/sdk/platform-tools/adb",
-            "\(NSHomeDirectory())/Documents/android/platform-tools/adb",
-        ]
-
-        for path in systemPaths {
-            if fm.fileExists(atPath: path) {
-                return path
-            }
-        }
-
-        // 3. Fallback to just "adb" and hope it's in the process PATH
-        return "adb"
     }
 
     private func isImageCompatible(id: String) -> Bool {

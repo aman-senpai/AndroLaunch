@@ -68,6 +68,9 @@
 				31A780342DB522BD00C8039D /* Sources */,
 				31A780352DB522BD00C8039D /* Frameworks */,
 				31A780362DB522BD00C8039D /* Resources */,
+				31A7B0C12DB7A00000C8039D /* Bundle device assets */,
+				31A7B0C22DB7A00000C8039D /* Embed in-process adb */,
+				31A7B0C32DB7A00000C8039D /* Embed in-process mirror engine */,
 			);
 			buildRules = (
 			);
@@ -128,6 +131,66 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		31A7B0C12DB7A00000C8039D /* Bundle device assets */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle device assets";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$SRCROOT/../scripts/bundle-macos-tools.sh\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$EXPANDED_CODE_SIGN_IDENTITY\"\n";
+		};
+		31A7B0C22DB7A00000C8039D /* Embed in-process adb */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed in-process adb";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\nADB_LIB=\"$SRCROOT/../.build-cache/native/build/adb/vendor/libandro_adb.dylib\"\nADB_FRAMEWORKS=\"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH\"\nif [ ! -f \"$ADB_LIB\" ]; then\n  echo \"error: missing $ADB_LIB; run native/adb/scripts/build.sh\" >&2\n  exit 1\nfi\nmkdir -p \"$ADB_FRAMEWORKS\"\nditto \"$ADB_LIB\" \"$ADB_FRAMEWORKS/libandro_adb.dylib\"\nchmod 755 \"$ADB_FRAMEWORKS/libandro_adb.dylib\"\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ -z \"$IDENTITY\" ] || [ \"$IDENTITY\" = \"not set\" ]; then IDENTITY=\"-\"; fi\ncodesign --force --sign \"$IDENTITY\" \"$ADB_FRAMEWORKS/libandro_adb.dylib\"\ncodesign --verify --strict \"$ADB_FRAMEWORKS/libandro_adb.dylib\"\necho \"Embedded adb -> $ADB_FRAMEWORKS/libandro_adb.dylib\"\n";
+		};
+		31A7B0C32DB7A00000C8039D /* Embed in-process mirror engine */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed in-process mirror engine";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$SRCROOT/../scripts/embed-mirror-engine.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		31A780342DB522BD00C8039D /* Sources */ = {
@@ -270,23 +333,40 @@
 				CODE_SIGN_ENTITLEMENTS = AndroLaunch/AndroLaunch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_APP_SANDBOX = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../native/adb/include",
+					"$(SRCROOT)/../native/engine/include",
+				);
 				INFOPLIST_FILE = AndroLaunch/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../.build-cache/native/build/adb/vendor",
+					"$(SRCROOT)/../.build-cache/native/build/engine/app",
+				);
+				MARKETING_VERSION = 1.0.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-landro_adb",
+					"-landro_mirror",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.senpai.AndroLaunch;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "AndroLaunch/Core/Native/AndroLaunch-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -297,25 +377,44 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = AndroLaunch/AndroLaunch.entitlements;
+				ENABLE_HARDENED_RUNTIME = YES;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_APP_SANDBOX = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../native/adb/include",
+					"$(SRCROOT)/../native/engine/include",
+				);
 				INFOPLIST_FILE = AndroLaunch/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../.build-cache/native/build/adb/vendor",
+					"$(SRCROOT)/../.build-cache/native/build/engine/app",
+				);
+				MARKETING_VERSION = 1.0.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-landro_adb",
+					"-landro_mirror",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.senpai.AndroLaunch;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
-				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = YES;
+				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "AndroLaunch/Core/Native/AndroLaunch-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;

@@ -5,7 +5,7 @@
 # The UI is Jetpack Compose + Material 3, so the canonical build is Gradle:
 # this script is a thin wrapper that sets up the local Gradle home (the daemon
 # and dependency cache must stay inside the repo because the build runs sandboxed),
-# assembles the debug APK, signs it with the long-standing debug keystore, and
+# assembles the selected variant and
 # copies it to the path the macOS app bundles.
 #
 # Requirements: a JDK 17+ (Android Studio's JBR is auto-detected), Android SDK
@@ -23,10 +23,28 @@ fi
 export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$REPO/.gradle}"
 
 cd "$ROOT"
-./gradlew --console=plain :app:assembleDebug "$@"
-
-APK="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
-[[ -f "$APK" ]] || { echo "missing build output: $APK" >&2; exit 1; }
+sdk=""
+if [[ -f local.properties ]]; then sdk="$(sed -n 's/^sdk.dir=//p' local.properties)"; fi
+export ANDROID_HOME="${sdk:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}}"
+case "${1:-Debug}" in
+  Release) variant=Release; shift ;;
+  Debug) variant=Debug; shift || true ;;
+  *) variant=Debug ;;
+esac
+./gradlew --console=plain ":app:assemble$variant" "$@"
+APK="app/build/outputs/apk/debug/app-debug.apk"
+if [[ "$variant" == Release ]]; then
+  APK="app/build/outputs/apk/release/app-release.apk"
+  if [[ -z "${COMPANION_KEYSTORE:-}" ]]; then
+    echo "Unsigned rehearsal only. Distribution requires COMPANION_KEYSTORE." >&2
+    APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+  fi
+  tools="$ANDROID_HOME/build-tools/34.0.0"
+  details="$("$tools/aapt" dump badging "$APK")"
+  [[ "$details" != *application-debuggable* ]] || exit 1
+  if [[ -n "${COMPANION_KEYSTORE:-}" ]]; then
+    cert="$("$tools/apksigner" verify --print-certs "$APK")"
+    [[ "$cert" != *"Android Debug"* && "$cert" == *"certificate SHA-256 digest: ${COMPANION_CERT_SHA256:?Set the approved signer digest}"* ]] || exit 1
+  fi
+fi
 cp "$APK" "$ROOT/AndroLaunchCompanion.apk"
-
-echo "built: $ROOT/AndroLaunchCompanion.apk ($(du -h "$ROOT/AndroLaunchCompanion.apk" | cut -f1))"

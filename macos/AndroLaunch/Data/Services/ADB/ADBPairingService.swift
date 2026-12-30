@@ -128,39 +128,40 @@ final class ADBPairingService: NSObject, ADBPairingServiceProtocol, NetServiceBr
     }
     
     private func pairDevice(ip: String, port: UInt16, endpoint: String) {
-        guard let adbPath = adbService.adbPath else {
-            pairingStatus.send("ADB not found. Cannot pair.")
+        guard adbService.isEmbeddedADB else {
+            pairingStatus.send("ADB is not available. Cannot pair.")
             return
         }
         isPairingAttemptInFlight = true
-        let command = "\(adbPath) pair \"\(ip):\(port)\" \(self.password)"
-        
-        commandExecutor.execute(command)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] completion in
-                guard let self = self else { return }
-                self.isPairingAttemptInFlight = false
-                if case .failure(let error) = completion {
-                    self.pairingStatus.send("Pairing error: \(Self.message(for: error)) Retrying...")
-                    self.processedPairingEndpoints.remove(endpoint)
-                    self.restartPairingDiscovery()
-                }
-            } receiveValue: { [weak self] output in
-                guard let self = self else { return }
-                if output.contains("Successfully paired to") || output.contains("already paired") {
-                    self.pairingStatus.send("Paired with \(ip). Connecting...")
-                    self.pairingBrowser?.stop() // Stop pairing scan
-                    self.pairingBrowser = nil
-                    self.startConnectDiscovery() // Start connect scan
+
+        // Pairing is a host-service call handled by the in-process adb library;
+        // no adb executable is spawned.
+        adbService.executeADBCommand(
+            arguments: ["pair", "\(ip):\(port)", password]
+        ) { [weak self] success, output, errorOutput in
+            guard let self else { return }
+            self.isPairingAttemptInFlight = false
+            let combined = (output ?? "") + "\n" + (errorOutput ?? "")
+            if success
+                && (combined.contains("Successfully paired to")
+                    || combined.contains("already paired"))
+            {
+                self.pairingStatus.send("Paired with \(ip). Connecting...")
+                self.pairingBrowser?.stop()
+                self.pairingBrowser = nil
+                self.startConnectDiscovery()
+            } else {
+                if !success, !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.pairingStatus.send("Pairing error: \(combined.trimmingCharacters(in: .whitespacesAndNewlines)) Retrying...")
                 } else {
                     self.pairingStatus.send("Pairing rejected. Retrying...")
-                    self.processedPairingEndpoints.remove(endpoint)
-                    self.restartPairingDiscovery()
                 }
+                self.processedPairingEndpoints.remove(endpoint)
+                self.restartPairingDiscovery()
             }
-            .store(in: &cancellables)
+        }
     }
-    
+
     // MARK: - Connect Discovery
     
     private func startConnectDiscovery() {
@@ -215,27 +216,24 @@ final class ADBPairingService: NSObject, ADBPairingServiceProtocol, NetServiceBr
     }
     
     private func connectDevice(ip: String, port: UInt16) {
-        guard let adbPath = adbService.adbPath else { return }
-        let command = "\(adbPath) connect \"\(ip):\(port)\""
-        
-        commandExecutor.execute(command)
-            .receive(on: DispatchQueue.main)
-            .sink { _ in
-                // On command failure, we just let the browser keep looking
-            } receiveValue: { [weak self] output in
-                if output.contains("connected to") || output.contains("already connected") {
-                    self?.pairingStatus.send("Connected to \(ip)!")
-                    self?.adbService.listDevices()
-                    
-                    // NEW LOGIC: Do NOT stop pairing. Signal completion.
-                    self?.pairingComplete.send()
-                } else {
-                    self?.pairingStatus.send("Connection failed. Waiting...")
-                }
+        guard adbService.isEmbeddedADB else { return }
+
+        adbService.executeADBCommand(arguments: ["connect", "\(ip):\(port)"]) {
+            [weak self] success, output, _ in
+            guard let self else { return }
+            let text = output ?? ""
+            if success
+                && (text.contains("connected to") || text.contains("already connected"))
+            {
+                self.pairingStatus.send("Connected to \(ip)!")
+                self.adbService.listDevices()
+                self.pairingComplete.send()
+            } else {
+                self.pairingStatus.send("Connection failed. Waiting...")
             }
-            .store(in: &cancellables)
+        }
     }
-    
+
     // MARK: - Helpers
     
     private static func message(for error: Error) -> String {

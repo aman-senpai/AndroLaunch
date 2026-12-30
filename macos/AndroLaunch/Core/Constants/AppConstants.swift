@@ -125,29 +125,6 @@ enum AppConstants {
         return nil
     }
 
-    // MARK: - ADB Paths
-
-    static let adbPaths: [String] = {
-        var paths: [String] = []
-        if let bundled = Bundle.main.url(forResource: "adb", withExtension: nil)?.path {
-            paths.append(bundled)
-        }
-        paths.append(contentsOf: [
-            "/usr/local/bin/adb",  // Homebrew
-            "/opt/homebrew/bin/adb",  // Homebrew (Apple Silicon)
-            "/usr/bin/adb",  // System default (less common)
-            "~/.android-sdk/platform-tools/adb",  // Example user path
-            "\(NSHomeDirectory())/Library/Android/sdk/platform-tools/adb",  // Standard Android Studio path
-        ])
-        return paths.map { ($0 as NSString).expandingTildeInPath }
-    }()
-
-    // MARK: - scrcpy Paths
-
-    static let scrcpyPaths = [
-        "/opt/homebrew/bin/scrcpy",
-        "/usr/local/bin/scrcpy",
-        "\(NSHomeDirectory())/.local/bin/scrcpy",
-        "/Applications/scrcpy.app/Contents/MacOS/scrcpy",
-    ]
+    static let embeddedADBLabel = "Embedded adb"
+    static let embeddedMirrorEngineLabel = "Embedded mirror engine"
 }

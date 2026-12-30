@@ -186,6 +186,7 @@ suite("EndpointStore") {
 
 runNotificationParserTests()
 runSDKToolsDetectionTests()
+runBundledToolsTests()
 runMCPLogicTests()
 runPhoneLogicTests()
 runConnectionLogicTests()

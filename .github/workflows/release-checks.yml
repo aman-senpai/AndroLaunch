@@ -1,0 +1,23 @@
+name: Release checks
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: brew install cmake ninja meson pkgconf nasm
+      - run: rustup toolchain install stable-aarch64-apple-darwin stable-x86_64-apple-darwin --profile minimal
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - run: scripts/build-macos.sh Release CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=-
+      - run: scripts/test-macos-logic.sh
+      - run: python3 kde/test/test_backend.py

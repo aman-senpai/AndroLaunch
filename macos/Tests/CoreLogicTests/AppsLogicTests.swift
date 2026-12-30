@@ -159,7 +159,9 @@ private func aaptDiscovery() {
         expect(AaptLocator.versionRank("junk") == [-1], "unparsable version sorts below")
 
         let root = NSTemporaryDirectory() + "androlaunch-aapt-\(UUID().uuidString)"
-        for version in ["33.0.1", "35.0.0"] {
+        // Versions above any real build-tools release keep the assertion stable
+        // on machines that also have an Android SDK installed.
+        for version in ["98.0.1", "99.0.0"] {
             let directory = root + "/build-tools/" + version
             try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
             let binary = directory + "/aapt2"
@@ -167,7 +169,7 @@ private func aaptDiscovery() {
             try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary)
         }
         let candidates = AaptLocator.candidatePaths(additionalSDKRoots: [root])
-        expect(candidates.first?.contains("35.0.0") == true, "newest build-tools is preferred")
+        expect(candidates.first?.contains("99.0.0") == true, "newest build-tools is preferred")
         expect(AaptLocator.aapt2Path(additionalSDKRoots: [root]) != nil, "aapt2 is discovered")
         try? FileManager.default.removeItem(atPath: root)
     }

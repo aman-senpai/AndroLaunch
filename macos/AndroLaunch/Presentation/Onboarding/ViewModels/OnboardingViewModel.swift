@@ -32,7 +32,6 @@ final class OnboardingViewModel: ObservableObject {
     // MARK: - Dependencies
 
     private let adbService: any ADBServiceProtocol
-    private let scrcpyService: any ScrcpyServiceProtocol
     private let homebrewService: any HomebrewServiceProtocol
 
     // MARK: - Dismiss
@@ -45,11 +44,9 @@ final class OnboardingViewModel: ObservableObject {
 
     init(
         adbService: any ADBServiceProtocol,
-        scrcpyService: any ScrcpyServiceProtocol,
         homebrewService: any HomebrewServiceProtocol
     ) {
         self.adbService = adbService
-        self.scrcpyService = scrcpyService
         self.homebrewService = homebrewService
     }
 
@@ -72,12 +69,9 @@ final class OnboardingViewModel: ObservableObject {
             adbStatus = .notFound
         }
 
-        // Check scrcpy
-        if let path = scrcpyService.detectScrcpyPath() {
-            scrcpyStatus = .found(path: path)
-        } else {
-            scrcpyStatus = .notFound
-        }
+        // The mirror engine is linked into the app; report it ready once the
+        // in-process adb backend is present. No scrcpy executable is checked.
+        scrcpyStatus = AdbBridge.isLinked ? .found(path: "Embedded mirror engine") : .notFound
 
         updateCanProceed()
     }
@@ -108,14 +102,9 @@ final class OnboardingViewModel: ObservableObject {
     }
 
     func installScrcpy() {
-        scrcpyStatus = .installing(phase: "Preparing...")
-        performInstall(formula: "scrcpy", dependencyID: "scrcpy") { [weak self] path in
-            self?.scrcpyStatus = .installed(path: path)
-            self?.updateCanProceed()
-        } onFail: { [weak self] error in
-            self?.scrcpyStatus = .failed(error: error)
-            self?.updateCanProceed()
-        }
+        // The engine is already linked; re-check instead of installing a tool.
+        scrcpyStatus = AdbBridge.isLinked ? .found(path: "Embedded mirror engine") : .failed(error: "The embedded mirror engine is unavailable in this build.")
+        updateCanProceed()
     }
 
     private func performInstall(
@@ -177,10 +166,20 @@ final class OnboardingViewModel: ObservableObject {
         var items: [(String, String, Bool)] = []
 
         switch adbStatus {
-        case .found:
-            items.append(("checkmark.circle.fill", "ADB is ready for device connections", true))
-        case .installed:
-            items.append(("checkmark.circle.fill", "ADB installed for device connections", true))
+        case .found(let path):
+            if path == AppConstants.embeddedADBLabel {
+                items.append(
+                    ("checkmark.circle.fill", "Embedded adb is ready for device connections", true))
+            } else {
+                items.append(("checkmark.circle.fill", "ADB is ready for device connections", true))
+            }
+        case .installed(let path):
+            if path == AppConstants.embeddedADBLabel {
+                items.append(
+                    ("checkmark.circle.fill", "Embedded adb is ready for device connections", true))
+            } else {
+                items.append(("checkmark.circle.fill", "ADB installed for device connections", true))
+            }
         case .notFound:
             items.append(("minus.circle.fill", "ADB not installed — device actions unavailable", false))
         case .failed(let error):
@@ -191,13 +190,13 @@ final class OnboardingViewModel: ObservableObject {
 
         switch scrcpyStatus {
         case .found:
-            items.append(("checkmark.circle.fill", "scrcpy is ready for screen mirroring", true))
+            items.append(("checkmark.circle.fill", "Embedded mirror engine is ready for screen mirroring", true))
         case .installed:
-            items.append(("checkmark.circle.fill", "scrcpy installed for screen mirroring", true))
+            items.append(("checkmark.circle.fill", "Embedded mirror engine is ready for screen mirroring", true))
         case .notFound:
-            items.append(("minus.circle.fill", "scrcpy not installed — mirroring unavailable", false))
+            items.append(("minus.circle.fill", "Embedded mirror engine unavailable — mirroring unavailable", false))
         case .failed(let error):
-            items.append(("xmark.circle.fill", "scrcpy: \(error)", false))
+            items.append(("xmark.circle.fill", "Mirror engine: \(error)", false))
         case .checking, .installing:
             break
         }

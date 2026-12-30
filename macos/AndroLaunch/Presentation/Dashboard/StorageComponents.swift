@@ -3,14 +3,16 @@
 //  AndroLaunch
 //
 //  File-management card shared by the device dashboard and the storage window.
-//  Shows the used/total bar with the category split, then Camera / SD Card / Root
-//  rows whose "Open" and "Mount" actions materialize a local Finder mirror.
+//  Shows the used/total bar with the category split, then User files / Camera /
+//  Root / SD Card rows whose "Open" action materializes a local Finder mirror
+//  and whose refresh action replaces it from the phone.
 //
 //  Owned by the storage feature. The dashboard embeds this card and optionally
 //  supplies its own callbacks; with no callbacks the card drives the storage and
 //  Finder services directly.
 //
 
+import AppKit
 import SwiftUI
 
 // MARK: - Card
@@ -19,27 +21,22 @@ struct StorageOverviewCard: View {
     let deviceID: String
     let deviceName: String?
     private let onAnalytics: (() -> Void)?
-    private let onOpen: ((FinderMirrorScope) -> Void)?
-    private let onMount: ((FinderMirrorScope) -> Void)?
     private let previewSnapshot: StorageSnapshot?
 
     @ObservedObject private var service = StorageService.shared
     @ObservedObject private var finder = FinderMirrorService.shared
+    @State private var refreshScope: FinderMirrorScope?
 
     /// Dashboard usage: live storage for a device.
     /// `onAnalytics` is last so existing trailing-closure call sites keep working.
     init(
         deviceID: String,
         deviceName: String? = nil,
-        onOpen: ((FinderMirrorScope) -> Void)? = nil,
-        onMount: ((FinderMirrorScope) -> Void)? = nil,
         onAnalytics: (() -> Void)? = nil
     ) {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.onAnalytics = onAnalytics
-        self.onOpen = onOpen
-        self.onMount = onMount
         self.previewSnapshot = nil
     }
 
@@ -52,8 +49,6 @@ struct StorageOverviewCard: View {
         self.deviceID = previewSnapshot.deviceID
         self.deviceName = deviceName
         self.onAnalytics = onAnalytics
-        self.onOpen = nil
-        self.onMount = nil
         self.previewSnapshot = previewSnapshot
     }
 
@@ -68,11 +63,26 @@ struct StorageOverviewCard: View {
                     categoryStrip
                     finderNote
                     scopeRow
+                    sendFilesButton
                     footer
                 }
             }
         }
         .onAppear(perform: loadIfNeeded)
+        .confirmationDialog(
+            "Replace the local Finder copy?",
+            isPresented: Binding(
+                get: { refreshScope != nil },
+                set: { if !$0 { refreshScope = nil } }),
+            titleVisibility: .visible,
+            presenting: refreshScope
+        ) { scope in
+            Button("Refresh from Phone", role: .destructive) {
+                finder.refresh(deviceID: deviceID, scope: scope)
+            }
+        } message: { scope in
+            Text("Save any local changes to \(scope.title) somewhere else or send them to Android before refreshing.")
+        }
     }
 
     private var snapshot: StorageSnapshot? {
@@ -214,7 +224,7 @@ struct StorageOverviewCard: View {
                 .foregroundStyle(HubColor.textTertiary)
                 .padding(.top, 1)
             Text(
-                "Finder mirror: folders are copied locally to ~/AndroLaunch. A system File Provider mount is a signed extension and ships separately."
+                "Finder opens local copies under ~/AndroLaunch. To upload from Finder, select files and choose Services → Send to Android."
             )
             .font(.hubCaption)
             .foregroundStyle(HubColor.textTertiary)
@@ -226,69 +236,63 @@ struct StorageOverviewCard: View {
     // MARK: Scopes
 
     private var scopeRow: some View {
-        HStack(alignment: .top, spacing: 8) {
-            scopeColumn(
-                scope: .camera,
-                enabled: snapshot != nil,
-                mountOnly: false)
-            scopeColumn(
-                scope: .sdCard,
-                enabled: snapshot.map { !$0.removableVolumes.isEmpty } ?? false,
-                mountOnly: false)
-            scopeColumn(
-                scope: .root,
-                enabled: snapshot != nil,
-                mountOnly: true)
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+            scopeColumn(.userFiles)
+            scopeColumn(.camera)
+            scopeColumn(.root)
+            if snapshot?.removableVolumes.isEmpty == false {
+                scopeColumn(.sdCard)
+            }
         }
     }
 
-    private func scopeColumn(
-        scope: FinderMirrorScope, enabled: Bool, mountOnly: Bool
-    ) -> some View {
-        VStack(spacing: 6) {
-            HubIconTile(
-                systemName: scope.icon,
-                tint: enabled ? HubColor.accent : HubColor.textTertiary,
-                size: 28)
+    private func scopeColumn(_ scope: FinderMirrorScope) -> some View {
+        let enabled = previewSnapshot == nil && !finder.isRefreshing
+        return VStack(spacing: 6) {
+            HubIconTile(systemName: scope.icon, size: 28)
             Text(scope.title)
                 .font(.hubRowTitle)
-                .foregroundStyle(enabled ? HubColor.textPrimary : HubColor.textTertiary)
-                .lineLimit(1)
-            if scope == .sdCard, !enabled {
-                Text("No SD card")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(HubColor.textTertiary)
-            } else if mountOnly {
+                .foregroundStyle(HubColor.textPrimary)
+            HStack(spacing: 5) {
                 ScopeActionButton(
-                    title: "Mount",
-                    icon: "arrow.up.to.line",
+                    title: "Open",
+                    icon: nil,
                     enabled: enabled,
-                    accessibilityLabel: "Mount \(scope.title) in Finder"
+                    accessibilityLabel: "Open \(scope.title) in Finder"
                 ) {
-                    mount(scope)
+                    finder.open(deviceID: deviceID, scope: scope)
                 }
-            } else {
-                HStack(spacing: 5) {
-                    ScopeActionButton(
-                        title: "Open",
-                        icon: nil,
-                        enabled: enabled,
-                        accessibilityLabel: "Open \(scope.title) in Finder"
-                    ) {
-                        open(scope)
-                    }
-                    ScopeActionButton(
-                        title: nil,
-                        icon: "arrow.up.to.line",
-                        enabled: enabled,
-                        accessibilityLabel: "Mount \(scope.title) in Finder"
-                    ) {
-                        mount(scope)
-                    }
+                ScopeActionButton(
+                    title: nil,
+                    icon: "arrow.clockwise",
+                    enabled: enabled,
+                    accessibilityLabel: "Refresh \(scope.title) from phone"
+                ) {
+                    refreshScope = scope
                 }
+                .help("Refresh from Phone")
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private var sendFilesButton: some View {
+        HubActionButton(
+            title: "Send Files to Phone…",
+            icon: "square.and.arrow.up",
+            style: .secondary,
+            enabled: previewSnapshot == nil
+        ) {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = true
+            panel.prompt = "Send"
+            panel.message = "Send selected files to Downloads on \(resolvedDeviceName)."
+            panel.begin { response in
+                guard response == .OK else { return }
+                TransferCoordinator.shared.enqueue(files: panel.urls, deviceID: deviceID)
+            }
+        }
     }
 
     // MARK: Footer
@@ -364,22 +368,6 @@ struct StorageOverviewCard: View {
         guard previewSnapshot == nil else { return }
         if service.snapshot?.deviceID != deviceID, !service.isLoading {
             service.load(deviceID: deviceID)
-        }
-    }
-
-    private func open(_ scope: FinderMirrorScope) {
-        if let onOpen {
-            onOpen(scope)
-        } else if previewSnapshot == nil {
-            FinderMirrorService.shared.open(deviceID: deviceID, scope: scope)
-        }
-    }
-
-    private func mount(_ scope: FinderMirrorScope) {
-        if let onMount {
-            onMount(scope)
-        } else if previewSnapshot == nil {
-            FinderMirrorService.shared.mount(deviceID: deviceID, scope: scope)
         }
     }
 

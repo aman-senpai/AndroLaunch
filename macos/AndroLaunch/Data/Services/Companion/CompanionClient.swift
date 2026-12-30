@@ -771,7 +771,7 @@ final class CompanionClient: ObservableObject {
         }
         if lowered.contains("update_incompatible") {
             return """
-                A different build of AndroLaunch Comp is already installed. Uninstall it \
+                The existing companion has a different signing key. Removing it deletes its settings and permissions. If you want to switch builds, uninstall it \
                 on the phone ("AndroLaunch Comp") and install again.
                 """
         }

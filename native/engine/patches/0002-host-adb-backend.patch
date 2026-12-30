@@ -1,0 +1,1112 @@
+Route every adb operation through a host callback vtable (no subprocess).
+
+- New app/src/adb/adb_process.c: sc_adb_process_* wraps a long-running adb
+  command (the device-side scrcpy server). With a host backend it runs the
+  command on a worker thread through the backend's execute() callback; without
+  one it keeps the original subprocess+observer behaviour for the stock CLI.
+- app/src/adb/adb.{c,h}: sc_adb_set_backend()/sc_adb_has_backend() install the
+  andro_mirror_adb_backend vtable from include/andro_mirror.h. With a backend
+  installed, start/kill-server, forward/reverse (+remove), push, install and
+  arbitrary commands (devices -l, getprop, ip route, tcpip/connect/disconnect)
+  are dispatched to the host instead of sc_process_*. sc_adb_execute() refuses
+  to spawn when a backend is installed, and the engine library links a stub
+  process layer, so the dylib has no fork/exec/posix_spawn references.
+- app/src/server.{c,h}: the device server is started through
+  sc_adb_process_start() instead of sc_process_execute(), and observed through
+  sc_adb_process_listen/timedwait/close instead of sc_process_observer. The
+  device-side server jar path comes from options/params (embedders do not need
+  SCRCPY_SERVER_PATH). With a host backend the adb tunnel is kept until the
+  device server command has exited, because the in-process adb client
+  serializes the long-lived shell stream (removing the tunnel mid-session would
+  deadlock it); it is removed after termination, or deliberately left in place
+  if the server never exits (documented v1 limitation).
+
+
+--- a/app/src/adb/adb.h
++++ b/app/src/adb/adb.h
+@@ -8,6 +8,7 @@
+ 
+ #include "adb/adb_device.h"
+ #include "util/intr.h"
++#include "util/process.h"
+ 
+ #define SC_ADB_NO_STDOUT (1 << 0)
+ #define SC_ADB_NO_STDERR (1 << 1)
+@@ -24,6 +25,59 @@
+ const char *
+ sc_adb_get_executable(void);
+ 
++/*
++ * Host-provided adb backend (embedding API).
++ *
++ * When installed, all adb operations are dispatched to the backend callbacks
++ * and no subprocess is spawned. AndroLaunch uses this to run AOSP adb
++ * in-process (native/adb) instead of executing the adb binary.
++ */
++
++struct andro_mirror_adb_backend;
++
++void
++sc_adb_set_backend(const struct andro_mirror_adb_backend *backend);
++
++const struct andro_mirror_adb_backend *
++sc_adb_get_backend(void);
++
++bool
++sc_adb_has_backend(void);
++
++/*
++ * Handle for a long-running adb command (the device-side scrcpy server).
++ *
++ * With a host backend installed the command runs on a worker thread through
++ * the backend's execute() callback; without a backend it wraps a subprocess
++ * exactly like before. The engine uses this instead of sc_process_* so that a
++ * backend session never forks.
++ */
++struct sc_adb_process;
++
++struct sc_adb_process *
++sc_adb_process_start(const char *const argv[], unsigned flags);
++
++bool
++sc_adb_process_listen(struct sc_adb_process *process,
++                      const struct sc_process_listener *listener,
++                      void *userdata);
++
++/* Return true if the process terminated before the deadline. */
++bool
++sc_adb_process_timedwait(struct sc_adb_process *process, sc_tick deadline);
++
++/* Block until the process terminated. */
++void
++sc_adb_process_wait(struct sc_adb_process *process);
++
++/* Best-effort termination (a backend command cannot be cancelled in v1). */
++void
++sc_adb_process_terminate(struct sc_adb_process *process);
++
++/* Release the handle; joins the worker/observer thread when possible. */
++void
++sc_adb_process_close(struct sc_adb_process *process);
++
+ enum sc_adb_device_selector_type {
+     SC_ADB_DEVICE_SELECT_ALL,
+     SC_ADB_DEVICE_SELECT_SERIAL,
+--- a/app/src/adb/adb.c
++++ b/app/src/adb/adb.c
+@@ -8,6 +8,7 @@
+ 
+ #include "adb/adb_device.h"
+ #include "adb/adb_parser.h"
++#include "andro_mirror.h"
+ #include "util/env.h"
+ #include "util/file.h"
+ #include "util/log.h"
+@@ -27,9 +28,127 @@
+ #define SC_ADB_COMMAND(...) { sc_adb_get_executable(), __VA_ARGS__, NULL }
+ 
+ static char *adb_executable;
++
++/*
++ * Host-provided adb backend (embedding API).
++ *
++ * When set, every adb operation is dispatched to these callbacks and no
++ * subprocess is ever spawned. This is how AndroLaunch runs adb in-process.
++ */
++static const struct andro_mirror_adb_backend *adb_backend;
++
++void
++sc_adb_set_backend(const struct andro_mirror_adb_backend *backend) {
++    adb_backend = backend;
++}
++
++const struct andro_mirror_adb_backend *
++sc_adb_get_backend(void) {
++    return adb_backend;
++}
++
++bool
++sc_adb_has_backend(void) {
++    return adb_backend;
++}
++
++static void
++sc_adb_backend_free_string(char *string) {
++    if (!string) {
++        return;
++    }
++    if (adb_backend->free_string) {
++        adb_backend->free_string(adb_backend->userdata, string);
++    } else {
++        free(string);
++    }
++}
++
++#define SC_ADB_MAX_COMMAND_STRING_LEN 1024
++
++// Defined below; used to build readable failure messages.
++static size_t
++argv_to_string(const char *const *argv, char *buf, size_t bufsize);
++
++static void
++sc_adb_backend_log_failure(const char *const argv[], int result,
++                           int exit_code) {
++    char buf[SC_ADB_MAX_COMMAND_STRING_LEN];
++    // Skip the adb executable entry to match the backend's argv
++    argv_to_string(argv + 1, buf, sizeof(buf));
++    if (result) {
++        LOGE("adb backend could not run: %s", buf);
++    } else {
++        LOGE("adb backend command failed (exit code %d): %s", exit_code, buf);
++    }
++}
++
++/*
++ * Run `argv` through the host backend, capturing stdout/stderr.
++ *
++ * `argv` follows the SC_ADB_COMMAND() convention (argv[0] is the adb
++ * executable, which is not forwarded to the backend). When `out_stdout` or
++ * `out_stderr` is non-NULL the corresponding output is returned and the caller
++ * must free it with sc_adb_backend_free_string(); otherwise it is printed to
++ * the host console, like the subprocess path does.
++ */
++static bool
++sc_adb_backend_execute(const char *const argv[], unsigned flags,
++                       char **out_stdout, char **out_stderr,
++                       int *out_exit_code) {
++    assert(adb_backend);
++    assert(adb_backend->execute);
++
++    char *stdout_buf = NULL;
++    char *stderr_buf = NULL;
++    int exit_code = -1;
++
++    int result = adb_backend->execute(adb_backend->userdata, argv + 1,
++                                      &stdout_buf, &stderr_buf, &exit_code);
++    bool ok = result == 0 && exit_code == 0;
++
++    if (!out_stdout && !(flags & SC_ADB_NO_STDOUT) && stdout_buf) {
++        fputs(stdout_buf, stdout);
++        fflush(stdout);
++    }
++    if (!out_stderr && !(flags & SC_ADB_NO_STDERR) && stderr_buf) {
++        fputs(stderr_buf, stderr);
++        fflush(stderr);
++    }
+ 
++    if (!ok && !(flags & SC_ADB_NO_LOGERR)) {
++        sc_adb_backend_log_failure(argv, result, exit_code);
++    }
++
++    if (out_stdout) {
++        *out_stdout = stdout_buf;
++    } else {
++        sc_adb_backend_free_string(stdout_buf);
++    }
++    if (out_stderr) {
++        *out_stderr = stderr_buf;
++    } else {
++        sc_adb_backend_free_string(stderr_buf);
++    }
++    if (out_exit_code) {
++        *out_exit_code = exit_code;
++    }
++
++    return ok;
++}
++
+ bool
+ sc_adb_init(void) {
++    if (adb_backend) {
++        LOGD("Using host-provided adb backend (in-process, no subprocess)");
++        adb_executable = strdup("adb");
++        if (!adb_executable) {
++            LOG_OOM();
++            return false;
++        }
++        return true;
++    }
++
+     adb_executable = sc_get_env("ADB");
+     if (adb_executable) {
+         LOGD("Using adb: %s", adb_executable);
+@@ -203,6 +322,14 @@
+ 
+ static sc_pid
+ sc_adb_execute_p(const char *const argv[], unsigned flags, sc_pipe *pout) {
++    if (adb_backend) {
++        // With a host backend installed the engine never spawns processes:
++        // long-running commands go through sc_adb_process_start().
++        LOGE("adb execute requested with a host backend installed; "
++             "subprocess execution is disabled");
++        return SC_PROCESS_NONE;
++    }
++
+     unsigned process_flags = 0;
+     if (flags & SC_ADB_NO_STDOUT) {
+         process_flags |= SC_PROCESS_NO_STDOUT;
+@@ -231,6 +358,18 @@
+ 
+ bool
+ sc_adb_start_server(struct sc_intr *intr, unsigned flags) {
++    if (adb_backend) {
++        int r = adb_backend->start_server
++              ? adb_backend->start_server(adb_backend->userdata) : 0;
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb start-server failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     const char *const argv[] = SC_ADB_COMMAND("start-server");
+ 
+     sc_pid pid = sc_adb_execute(argv, flags);
+@@ -239,6 +378,18 @@
+ 
+ bool
+ sc_adb_kill_server(struct sc_intr *intr, unsigned flags) {
++    if (adb_backend) {
++        int r = adb_backend->kill_server
++              ? adb_backend->kill_server(adb_backend->userdata) : 0;
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb kill-server failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     const char *const argv[] = SC_ADB_COMMAND("kill-server");
+ 
+     sc_pid pid = sc_adb_execute(argv, flags);
+@@ -248,6 +399,19 @@
+ bool
+ sc_adb_forward(struct sc_intr *intr, const char *serial, uint16_t local_port,
+                const char *device_socket_name, unsigned flags) {
++    if (adb_backend) {
++        assert(adb_backend->forward);
++        int r = adb_backend->forward(adb_backend->userdata, serial, local_port,
++                                     device_socket_name);
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb forward failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     char local[4 + 5 + 1]; // tcp:PORT
+     char remote[108 + 14 + 1]; // localabstract:NAME
+ 
+@@ -272,6 +436,19 @@
+ bool
+ sc_adb_forward_remove(struct sc_intr *intr, const char *serial,
+                       uint16_t local_port, unsigned flags) {
++    if (adb_backend) {
++        assert(adb_backend->forward_remove);
++        int r = adb_backend->forward_remove(adb_backend->userdata, serial,
++                                            local_port);
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb forward --remove failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     char local[4 + 5 + 1]; // tcp:PORT
+     int r = snprintf(local, sizeof(local), "tcp:%" PRIu16, local_port);
+     assert(r >= 0 && (size_t) r < sizeof(local));
+@@ -289,6 +466,24 @@
+ sc_adb_reverse(struct sc_intr *intr, const char *serial,
+                const char *device_socket_name, uint16_t local_port,
+                unsigned flags) {
++    if (adb_backend) {
++        if (!adb_backend->reverse) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb reverse is not implemented by the host backend");
++            }
++            return false;
++        }
++        int r = adb_backend->reverse(adb_backend->userdata, serial, local_port,
++                                     device_socket_name);
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb reverse failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     char local[4 + 5 + 1]; // tcp:PORT
+     char remote[108 + 14 + 1]; // localabstract:NAME
+     int r = snprintf(local, sizeof(local), "tcp:%" PRIu16, local_port);
+@@ -312,6 +507,25 @@
+ bool
+ sc_adb_reverse_remove(struct sc_intr *intr, const char *serial,
+                       const char *device_socket_name, unsigned flags) {
++    if (adb_backend) {
++        if (!adb_backend->reverse_remove) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb reverse --remove is not implemented by the host "
++                     "backend");
++            }
++            return false;
++        }
++        int r = adb_backend->reverse_remove(adb_backend->userdata, serial,
++                                            device_socket_name);
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb reverse --remove failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     char remote[108 + 14 + 1]; // localabstract:NAME
+     int r = snprintf(remote, sizeof(remote), "localabstract:%s",
+                      device_socket_name);
+@@ -332,6 +546,22 @@
+ sc_adb_push(struct sc_intr *intr, const char *serial, const char *local,
+             const char *remote, unsigned flags) {
+     assert(serial);
++
++    if (adb_backend) {
++        if (!adb_backend->push) {
++            LOGE("adb push is not implemented by the host backend");
++            return false;
++        }
++        int r = adb_backend->push(adb_backend->userdata, serial, local, remote);
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb push failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     const char *const argv[] =
+         SC_ADB_COMMAND("-s", serial, "push", local, remote);
+ 
+@@ -344,6 +574,22 @@
+ sc_adb_install(struct sc_intr *intr, const char *serial, const char *local,
+                unsigned flags) {
+     assert(serial);
++
++    if (adb_backend) {
++        if (!adb_backend->install) {
++            LOGE("adb install is not implemented by the host backend");
++            return false;
++        }
++        int r = adb_backend->install(adb_backend->userdata, serial, local);
++        if (r) {
++            if (!(flags & SC_ADB_NO_LOGERR)) {
++                LOGE("adb install failed (host backend)");
++            }
++            return false;
++        }
++        return true;
++    }
++
+     const char *const argv[] =
+         SC_ADB_COMMAND("-s", serial, "install", "-r", local);
+ 
+@@ -355,6 +601,15 @@
+ bool
+ sc_adb_tcpip(struct sc_intr *intr, const char *serial, uint16_t port,
+              unsigned flags) {
++    if (adb_backend) {
++        char port_string[5 + 1];
++        int r = snprintf(port_string, sizeof(port_string), "%" PRIu16, port);
++        assert(r >= 0 && (size_t) r < sizeof(port_string));
++        const char *const backend_argv[] =
++            SC_ADB_COMMAND("-s", serial, "tcpip", port_string);
++        return sc_adb_backend_execute(backend_argv, flags, NULL, NULL, NULL);
++    }
++
+     char port_string[5 + 1];
+     int r = snprintf(port_string, sizeof(port_string), "%" PRIu16, port);
+     assert(r >= 0 && (size_t) r < sizeof(port_string));
+@@ -372,6 +627,26 @@
+ sc_adb_connect(struct sc_intr *intr, const char *ip_port, unsigned flags) {
+     const char *const argv[] = SC_ADB_COMMAND("connect", ip_port);
+ 
++    if (adb_backend) {
++        char *out = NULL;
++        bool ok = sc_adb_backend_execute(argv,
++                SC_ADB_NO_STDOUT | SC_ADB_NO_STDERR
++                    | (flags & SC_ADB_NO_LOGERR), &out, NULL, NULL);
++        bool connected = ok && out
++                      && (!strncmp("connected", out, sizeof("connected") - 1)
++                          || !strncmp("already connected", out,
++                                      sizeof("already connected") - 1));
++        if (!connected && !(flags & SC_ADB_NO_STDERR) && out) {
++            // "adb connect" also prints errors to stdout; re-print them
++            size_t len = strcspn(out, "\r\n");
++            out[len] = '\0';
++            fprintf(stderr, "%s\n", out);
++        }
++        sc_adb_backend_free_string(out);
++        return connected;
++    }
++
++
+     sc_pipe pout;
+     sc_pid pid = sc_adb_execute_p(argv, flags, &pout);
+     if (pid == SC_PROCESS_NONE) {
+@@ -415,6 +690,11 @@
+     assert(ip_port);
+     const char *const argv[] = SC_ADB_COMMAND("disconnect", ip_port);
+ 
++    if (adb_backend) {
++        return sc_adb_backend_execute(argv, flags, NULL, NULL, NULL);
++    }
++
++
+     sc_pid pid = sc_adb_execute(argv, flags);
+     return process_check_success_intr(intr, pid, "adb disconnect", flags);
+ }
+@@ -424,6 +704,21 @@
+                     struct sc_vec_adb_devices *out_vec) {
+     const char *const argv[] = SC_ADB_COMMAND("devices", "-l");
+ 
++    if (adb_backend) {
++        char *out = NULL;
++        bool ok = sc_adb_backend_execute(argv,
++                SC_ADB_NO_STDOUT | SC_ADB_NO_STDERR
++                    | (flags & SC_ADB_NO_LOGERR), &out, NULL, NULL);
++        if (!ok || !out) {
++            sc_adb_backend_free_string(out);
++            return false;
++        }
++        ok = sc_adb_parse_devices(out, out_vec);
++        sc_adb_backend_free_string(out);
++        return ok;
++    }
++
++
+ #define BUFSIZE 65536
+     char *buf = malloc(BUFSIZE);
+     if (!buf) {
+@@ -668,6 +963,23 @@
+ sc_adb_getprop(struct sc_intr *intr, const char *serial, const char *prop,
+                unsigned flags) {
+     assert(serial);
++
++    if (adb_backend) {
++        const char *const argv[] =
++            SC_ADB_COMMAND("-s", serial, "shell", "getprop", prop);
++        char *out = NULL;
++        bool ok = sc_adb_backend_execute(argv,
++                SC_ADB_NO_STDOUT | SC_ADB_NO_STDERR | SC_ADB_NO_LOGERR,
++                &out, NULL, NULL);
++        if (!ok || !out) {
++            sc_adb_backend_free_string(out);
++            return NULL;
++        }
++        size_t len = strcspn(out, " \r\n");
++        out[len] = '\0';
++        return out; // caller frees with free()
++    }
++
+     const char *const argv[] =
+         SC_ADB_COMMAND("-s", serial, "shell", "getprop", prop);
+ 
+@@ -702,6 +1014,23 @@
+ char *
+ sc_adb_get_device_ip(struct sc_intr *intr, const char *serial, unsigned flags) {
+     assert(serial);
++
++    if (adb_backend) {
++        const char *const argv[] =
++            SC_ADB_COMMAND("-s", serial, "shell", "ip", "route");
++        char *out = NULL;
++        bool ok = sc_adb_backend_execute(argv,
++                SC_ADB_NO_STDOUT | SC_ADB_NO_STDERR | SC_ADB_NO_LOGERR,
++                &out, NULL, NULL);
++        if (!ok || !out) {
++            sc_adb_backend_free_string(out);
++            return NULL;
++        }
++        char *ip = sc_adb_parse_device_ip(out);
++        sc_adb_backend_free_string(out);
++        return ip;
++    }
++
+     const char *const argv[] =
+         SC_ADB_COMMAND("-s", serial, "shell", "ip", "route");
+ 
+--- /dev/null
++++ b/app/src/adb/adb_process.c
+@@ -0,0 +1,344 @@
++#include "adb.h"
++
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "andro_mirror.h"
++#include "util/log.h"
++
++/*
++ * Long-running adb command handles (the device-side scrcpy server).
++ *
++ * Two modes:
++ *
++ *  - Host backend (AndroLaunch): the command runs on a worker thread through
++ *    andro_mirror_adb_backend.execute(). No process is created. The engine
++ *    observes termination (sc_adb_process_listen/timedwait) exactly like it
++ *    observes a subprocess PID.
++ *
++ *  - No backend (stock scrcpy CLI): the historical subprocess + observer
++ *    implementation is kept untouched, so the CLI keeps its behaviour.
++ */
++
++struct sc_adb_process {
++    bool backend_mode;
++
++    sc_mutex mutex;
++    sc_cond cond;
++    bool done;
++    int exit_code;
++
++    /* Host backend mode */
++    sc_thread thread;
++    bool thread_started;
++    char **argv; // owned copy, without the adb executable
++    bool abandoned; // the worker may not be joined; the handle is leaked
++
++    /* Subprocess mode */
++    sc_pid pid;
++    struct sc_process_observer observer;
++    bool observer_started;
++    bool observer_joined;
++    bool reaped;
++
++    const struct sc_process_listener *listener;
++    void *listener_userdata;
++};
++
++static void
++free_argv(char **argv) {
++    if (!argv) {
++        return;
++    }
++    for (size_t i = 0; argv[i]; ++i) {
++        free(argv[i]);
++    }
++    free(argv);
++}
++
++static int
++sc_adb_process_run_backend(void *userdata) {
++    struct sc_adb_process *process = userdata;
++    const struct andro_mirror_adb_backend *backend = sc_adb_get_backend();
++    assert(backend);
++    assert(backend->execute);
++
++    char *stdout_buf = NULL;
++    char *stderr_buf = NULL;
++    int exit_code = -1;
++
++    int result = backend->execute(backend->userdata,
++                                  (const char *const *) process->argv,
++                                  &stdout_buf, &stderr_buf, &exit_code);
++
++    /*
++     * The device server logs to stdout. The subprocess implementation inherits
++     * the console, so forward the captured output here to keep the same
++     * observability.
++     */
++    if (stdout_buf && *stdout_buf) {
++        fputs(stdout_buf, stdout);
++        fflush(stdout);
++    }
++    if (stderr_buf && *stderr_buf) {
++        fputs(stderr_buf, stderr);
++        fflush(stderr);
++    }
++
++    if (backend->free_string) {
++        if (stdout_buf) {
++            backend->free_string(backend->userdata, stdout_buf);
++        }
++        if (stderr_buf) {
++            backend->free_string(backend->userdata, stderr_buf);
++        }
++    } else {
++        free(stdout_buf);
++        free(stderr_buf);
++    }
++
++    sc_mutex_lock(&process->mutex);
++    process->done = true;
++    process->exit_code = result == 0 ? exit_code : -1;
++    const struct sc_process_listener *listener = process->listener;
++    void *listener_userdata = process->listener_userdata;
++    sc_cond_signal(&process->cond);
++    sc_mutex_unlock(&process->mutex);
++
++    if (listener) {
++        listener->on_terminated(listener_userdata);
++    }
++
++    return 0;
++}
++
++struct sc_adb_process *
++sc_adb_process_start(const char *const argv[], unsigned flags) {
++    assert(argv);
++    assert(argv[0]);
++
++    const struct andro_mirror_adb_backend *backend = sc_adb_get_backend();
++
++    struct sc_adb_process *process = calloc(1, sizeof(*process));
++    if (!process) {
++        LOG_OOM();
++        return NULL;
++    }
++
++    process->backend_mode = backend != NULL;
++
++    if (!sc_mutex_init(&process->mutex)) {
++        free(process);
++        return NULL;
++    }
++    if (!sc_cond_init(&process->cond)) {
++        sc_mutex_destroy(&process->mutex);
++        free(process);
++        return NULL;
++    }
++
++    if (backend) {
++        // Copy argv[1..] (the backend receives the arguments after the adb
++        // executable, matching a normal command line).
++        size_t argc = 0;
++        while (argv[argc]) {
++            ++argc;
++        }
++        assert(argc > 1);
++
++        process->argv = calloc(argc, sizeof(*process->argv));
++        if (!process->argv) {
++            LOG_OOM();
++            goto error_free_sync;
++        }
++        for (size_t i = 1; i < argc; ++i) {
++            process->argv[i - 1] = strdup(argv[i]);
++            if (!process->argv[i - 1]) {
++                LOG_OOM();
++                goto error_free_argv;
++            }
++        }
++
++        if (!sc_thread_create(&process->thread, sc_adb_process_run_backend,
++                              "adb-server", process)) {
++            LOGE("Could not create the adb backend thread");
++            goto error_free_argv;
++        }
++        process->thread_started = true;
++        return process;
++    }
++
++    // Subprocess mode (stock scrcpy CLI only; the engine always has a backend)
++    unsigned process_flags = 0;
++    if (flags & SC_ADB_NO_STDOUT) {
++        process_flags |= SC_PROCESS_NO_STDOUT;
++    }
++    if (flags & SC_ADB_NO_STDERR) {
++        process_flags |= SC_PROCESS_NO_STDERR;
++    }
++
++    enum sc_process_result result =
++        sc_process_execute_p(argv, &process->pid, process_flags,
++                             NULL, NULL, NULL);
++    if (result != SC_PROCESS_SUCCESS) {
++        goto error_free_sync;
++    }
++
++    return process;
++
++error_free_argv:
++    free_argv(process->argv);
++    process->argv = NULL;
++error_free_sync:
++    sc_cond_destroy(&process->cond);
++    sc_mutex_destroy(&process->mutex);
++    free(process);
++    return NULL;
++}
++
++bool
++sc_adb_process_listen(struct sc_adb_process *process,
++                      const struct sc_process_listener *listener,
++                      void *userdata) {
++    assert(process);
++
++    if (process->backend_mode) {
++        sc_mutex_lock(&process->mutex);
++        process->listener = listener;
++        process->listener_userdata = userdata;
++        bool done = process->done;
++        sc_mutex_unlock(&process->mutex);
++
++        if (done && listener) {
++            // The command already finished before we started listening.
++            listener->on_terminated(userdata);
++        }
++        return true;
++    }
++
++    bool ok = sc_process_observer_init(&process->observer, process->pid,
++                                       listener, userdata);
++    process->observer_started = ok;
++    return ok;
++}
++
++bool
++sc_adb_process_timedwait(struct sc_adb_process *process, sc_tick deadline) {
++    assert(process);
++
++    if (!process->backend_mode) {
++        if (!process->observer_started) {
++            return false;
++        }
++        return sc_process_observer_timedwait(&process->observer, deadline);
++    }
++
++    sc_mutex_lock(&process->mutex);
++    while (!process->done) {
++        if (!sc_cond_timedwait(&process->cond, &process->mutex, deadline)) {
++            sc_mutex_unlock(&process->mutex);
++            return false;
++        }
++    }
++    sc_mutex_unlock(&process->mutex);
++    return true;
++}
++
++void
++sc_adb_process_wait(struct sc_adb_process *process) {
++    assert(process);
++
++    if (!process->backend_mode) {
++        if (!process->reaped) {
++            process->exit_code = sc_process_wait(process->pid, true);
++            process->reaped = true;
++            process->done = true;
++        }
++        return;
++    }
++
++    sc_mutex_lock(&process->mutex);
++    while (!process->done) {
++        sc_cond_wait(&process->cond, &process->mutex);
++    }
++    sc_mutex_unlock(&process->mutex);
++}
++
++void
++sc_adb_process_terminate(struct sc_adb_process *process) {
++    assert(process);
++
++    if (!process->backend_mode) {
++        sc_process_terminate(process->pid);
++        return;
++    }
++
++    /*
++     * v1 limitation: andro_mirror_adb_backend has no cancel callback, so a
++     * blocking execute() cannot be interrupted from the engine. The device
++     * server still exits when its sockets are closed, which is the normal
++     * teardown path. This is only the last-resort watchdog path.
++     */
++    LOGW("Cannot cancel the device server command through the host backend "
++         "(v1 has no cancellation callback); waiting for it to exit");
++}
++
++void
++sc_adb_process_close(struct sc_adb_process *process) {
++    if (!process) {
++        return;
++    }
++
++    if (process->backend_mode) {
++        sc_mutex_lock(&process->mutex);
++        bool done = process->done;
++        sc_mutex_unlock(&process->mutex);
++
++        if (process->thread_started) {
++            if (done) {
++                sc_thread_join(&process->thread, NULL);
++                process->thread_started = false;
++            } else {
++                /*
++                 * The worker is still blocked in the backend. Its state must
++                 * stay alive, so abandon (leak) this handle rather than free
++                 * memory a live thread is using. The process exits shortly
++                 * after (the device server closes its sockets); the engine
++                 * reports the session result regardless.
++                 */
++                LOGW("Device server command is still running; abandoning its "
++                     "handle instead of freeing live state");
++                process->abandoned = true;
++                return;
++            }
++        }
++
++        free_argv(process->argv);
++        sc_cond_destroy(&process->cond);
++        sc_mutex_destroy(&process->mutex);
++        free(process);
++        return;
++    }
++
++    // Subprocess mode
++    if (process->observer_started && !process->observer_joined) {
++        sc_process_observer_join(&process->observer);
++        process->observer_joined = true;
++    }
++    if (process->observer_started) {
++        sc_process_observer_destroy(&process->observer);
++        process->observer_started = false;
++    }
++    if (!process->reaped) {
++        sc_process_wait(process->pid, true);
++        process->reaped = true;
++        process->done = true;
++    }
++
++    free_argv(process->argv);
++    sc_cond_destroy(&process->cond);
++    sc_mutex_destroy(&process->mutex);
++    free(process);
++}
+--- a/app/src/server.h
++++ b/app/src/server.h
+@@ -21,6 +21,8 @@
+ struct sc_server_params {
+     uint32_t scid;
+     const char *req_serial;
++    /* Host-provided local path of server.jar (embedding API); NULL = default. */
++    const char *server_path;
+     enum sc_log_level log_level;
+     enum sc_codec video_codec;
+     enum sc_codec audio_codec;
+--- a/app/src/server.c
++++ b/app/src/server.c
+@@ -24,7 +24,14 @@
+ #define SC_SOCKET_NAME_PREFIX "scrcpy_"
+ 
+ static char *
+-get_server_path(void) {
++get_server_path(const struct sc_server_params *params) {
++    if (params->server_path) {
++        // Set by an embedder (AndroLaunch mirror engine): do not read the
++        // process environment or default install locations.
++        LOGD("Using host-provided server: %s", params->server_path);
++        return strdup(params->server_path);
++    }
++
+     char *server_path = sc_get_env("SCRCPY_SERVER_PATH");
+     if (server_path) {
+         // if the envvar is set, use it
+@@ -54,8 +61,12 @@
+ }
+ 
+ static bool
+-push_server(struct sc_intr *intr, const char *serial) {
+-    char *server_path = get_server_path();
++push_server(struct sc_server *server) {
++    struct sc_intr *intr = &server->intr;
++    const char *serial = server->serial;
++    assert(serial);
++
++    char *server_path = get_server_path(&server->params);
+     if (!server_path) {
+         return false;
+     }
+@@ -205,10 +216,10 @@
+     return true;
+ }
+ 
+-static sc_pid
++static struct sc_adb_process *
+ execute_server(struct sc_server *server,
+                const struct sc_server_params *params) {
+-    sc_pid pid = SC_PROCESS_NONE;
++    struct sc_adb_process *process = NULL;
+ 
+     const char *serial = server->serial;
+     assert(serial);
+@@ -226,7 +237,7 @@
+     uint16_t sdk_version = sc_adb_get_device_sdk_version(&server->intr, serial);
+     if (!sdk_version) {
+         LOGE("Could not determine SDK version");
+-        return 0;
++        return NULL;
+     }
+ 
+ # define SERVER_DEBUGGER_PORT "5005"
+@@ -476,14 +487,14 @@
+     // Then click on "Debug"
+ #endif
+     // Inherit both stdout and stderr (all server logs are printed to stdout)
+-    pid = sc_adb_execute(cmd, 0);
++    process = sc_adb_process_start(cmd, 0);
+ 
+ end:
+     for (unsigned i = dyn_idx; i < count; ++i) {
+         free((char *) cmd[i]);
+     }
+ 
+-    return pid;
++    return process;
+ }
+ 
+ static bool
+@@ -713,9 +724,15 @@
+         (void) ok; // error already logged
+     }
+ 
+-    // we don't need the adb tunnel anymore
+-    sc_adb_tunnel_close(tunnel, &server->intr, serial,
+-                        server->device_socket_name);
++    // We don't need the adb tunnel anymore (embedded mode keeps it until the
++    // device server command has exited: the backend's long-running shell owns
++    // the adb client connection, so removing the tunnel now would block).
++    if (!sc_adb_has_backend()) {
++        sc_adb_tunnel_close(tunnel, &server->intr, serial,
++                            server->device_socket_name);
++    } else {
++        LOGD("Keeping the ADB tunnel for the session (host adb backend)");
++    }
+ 
+     sc_socket first_socket = video ? video_socket
+                            : audio ? audio_socket
+@@ -1052,7 +1069,7 @@
+     assert(serial);
+     LOGD("Device serial: %s", serial);
+ 
+-    ok = push_server(&server->intr, serial);
++    ok = push_server(server);
+     if (!ok) {
+         goto error_connection_failed;
+     }
+@@ -1060,12 +1077,12 @@
+     // If --list-* is passed, then the server just prints the requested data
+     // then exits.
+     if (params->list) {
+-        sc_pid pid = execute_server(server, params);
+-        if (pid == SC_PROCESS_NONE) {
++        struct sc_adb_process *process = execute_server(server, params);
++        if (!process) {
+             goto error_connection_failed;
+         }
+-        sc_process_wait(pid, NULL); // ignore exit code
+-        sc_process_close(pid);
++        sc_adb_process_wait(process);
++        sc_adb_process_close(process);
+         // Wake up await_for_server()
+         server->cbs->on_connected(server, server->cbs_userdata);
+         return 0;
+@@ -1088,8 +1105,8 @@
+     }
+ 
+     // server will connect to our server socket
+-    sc_pid pid = execute_server(server, params);
+-    if (pid == SC_PROCESS_NONE) {
++    struct sc_adb_process *process = execute_server(server, params);
++    if (!process) {
+         sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
+                             server->device_socket_name);
+         goto error_connection_failed;
+@@ -1098,11 +1115,11 @@
+     static const struct sc_process_listener listener = {
+         .on_terminated = sc_server_on_terminated,
+     };
+-    struct sc_process_observer observer;
+-    ok = sc_process_observer_init(&observer, pid, &listener, server);
++    ok = sc_adb_process_listen(process, &listener, server);
+     if (!ok) {
+-        sc_process_terminate(pid);
+-        sc_process_wait(pid, true); // ignore exit code
++        sc_adb_process_terminate(process);
++        sc_adb_process_wait(process);
++        sc_adb_process_close(process);
+         sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
+                             server->device_socket_name);
+         goto error_connection_failed;
+@@ -1111,10 +1128,9 @@
+     ok = sc_server_connect_to(server, &server->info);
+     // The tunnel is always closed by server_connect_to()
+     if (!ok) {
+-        sc_process_terminate(pid);
+-        sc_process_wait(pid, true); // ignore exit code
+-        sc_process_observer_join(&observer);
+-        sc_process_observer_destroy(&observer);
++        sc_adb_process_terminate(process);
++        sc_adb_process_wait(process);
++        sc_adb_process_close(process);
+         goto error_connection_failed;
+     }
+ 
+@@ -1148,23 +1164,41 @@
+     // Give some delay for the server to terminate properly
+ #define WATCHDOG_DELAY SC_TICK_FROM_SEC(1)
+     sc_tick deadline = sc_tick_now() + WATCHDOG_DELAY;
+-    bool terminated = sc_process_observer_timedwait(&observer, deadline);
++    bool terminated = sc_adb_process_timedwait(process, deadline);
+ 
+     // After this delay, kill the server if it's not dead already.
+     // On some devices, closing the sockets is not sufficient to wake up the
+     // blocking calls while the device is asleep.
+     if (!terminated) {
+         // The process may have terminated since the check, but it is not
+-        // reaped (closed) yet, so its PID is still valid, and it is ok to call
+-        // sc_process_terminate() even in that case.
++        // reaped (closed) yet, so its PID is still valid (subprocess mode),
++        // and it is ok to call sc_adb_process_terminate() in that case.
+         LOGW("Killing the server...");
+-        sc_process_terminate(pid);
++        sc_adb_process_terminate(process);
+     }
+ 
+-    sc_process_observer_join(&observer);
+-    sc_process_observer_destroy(&observer);
++    sc_adb_process_close(process);
+ 
+-    sc_process_close(pid);
++    if (sc_adb_has_backend() && server->tunnel.enabled) {
++        /*
++         * With a host adb backend, the tunnel is not removed right after
++         * connecting: the long-running device server command keeps the
++         * in-process adb client connection busy (native/adb serializes shell
++         * streams). Now that the server is gone, the tunnel can be removed.
++         *
++         * If the server did not terminate, removing the tunnel would block on
++         * that same connection: leave the tunnel in place instead and report
++         * it (it is reclaimed when the adb server stops or the device
++         * disconnects).
++         */
++        if (terminated) {
++            sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
++                                server->device_socket_name);
++        } else {
++            LOGW("Device server did not terminate; leaving the ADB tunnel in "
++                 "place to avoid blocking the in-process adb client");
++        }
++    }
+ 
+     sc_server_kill_adb_if_requested(server);
+ 

@@ -48,7 +48,7 @@ Platform capabilities differ; Windows capture/quick actions and the transfer que
 
 ## 🛠️ Setup: Get Started in Minutes
 
-AndroLaunch requires `adb` to communicate with Android devices. For screen mirroring features, `scrcpy` is also required.
+The published v0.3.9 Mac build requires `adb` to communicate with Android devices. For screen mirroring features, `scrcpy` is also required.
 
 ### macOS Installation
 
@@ -370,8 +370,11 @@ Clipboard contents may contain passwords or other sensitive text. Enable sharing
 ./scripts/verify-milestone.sh
 ```
 
-This builds the macOS app, runs the Foundation logic suite, builds the
-Android companion, renders the dashboard and platform snapshots to `build/`, launches the
+The source candidate embeds ADB and the mirror engine as native libraries. It stages the pinned scrcpy server and the current Android companion before Xcode runs. The published downloads above still use their original dependencies.
+
+Install Xcode, Android SDK platform 34 and build tools 34.0.0, JDK 17+, Rust with both Mac toolchains, CMake, Ninja, Meson, pkg-config, NASM, xz and GNU build tools. Set `ANDROID_HOME` to the SDK root. See [release verification](RELEASE.md) for signing and distribution.
+
+The verification command builds the companion and Mac app, runs the Foundation logic suite, renders the dashboard and platform snapshots to `build/`, launches the
 app once, and exercises the local MCP server over stdio. The individual scripts are
 `scripts/build-macos.sh`, `scripts/test-macos-logic.sh`,
 `scripts/render-hub-snapshots.sh` and `android/build.sh`.

@@ -46,7 +46,7 @@ obj/
 *.vsix
 *.vsixmanifest
 .vs/
-packages/
+/windows/**/packages/
 *.nuget.props
 *.nuget.targets
 
@@ -95,3 +95,12 @@ android/local.properties
 # Local build/module caches used by the sandboxed build wrapper
 .build-cache/
 .build-tmp/
+
+*.jks
+*.keystore
+*.p12
+/macos/AndroLaunch/AndroLaunchCompanion.apk
+
+/windows/native/win-x64/
+/docs/spikes/artifacts/*.png
+/native/engine/tests/artifacts/*.png

@@ -49,6 +49,8 @@ namespace AndroLaunch.WinUI
             TrayIcon = new TrayIconService(ShowTrayMenu);
             TrayIcon.Initialize();
 
+            TryOpenNativeMirrorFromCommandLine();
+
             if (!AppSettingsStore.Current.HasCompletedOnboarding)
             {
                 ShowMainWindow("devices");
@@ -59,6 +61,40 @@ namespace AndroLaunch.WinUI
         private static void ShowTrayMenu()
         {
             TrayMenuWindow.ShowAtCursor();
+        }
+
+        /// <summary>
+        /// Development/verification seam for the native host:
+        /// <c>AndroLaunch.WinUI.exe --open-mirror-engine &lt;serial&gt;</c>.
+        /// Normal mirror actions keep their existing path until the Windows
+        /// engine/adb artifacts are shippable.
+        /// </summary>
+        private static void TryOpenNativeMirrorFromCommandLine()
+        {
+            string[] arguments = Environment.GetCommandLineArgs();
+            int flag = Array.IndexOf(arguments, "--open-mirror-engine");
+            if (flag < 0)
+            {
+                return;
+            }
+
+            string? serial = flag + 1 < arguments.Length && !arguments[flag + 1].StartsWith("-", StringComparison.Ordinal)
+                ? arguments[flag + 1]
+                : null;
+
+            if (string.IsNullOrWhiteSpace(serial))
+            {
+                ShowMainWindow("devices");
+                ShowError("Mirror unavailable", "Pass an authorized device serial after --open-mirror-engine.");
+                return;
+            }
+
+            Native.NativeMirrorWindow? window = Native.NativeMirrorWindow.TryOpen(serial, null, out string error);
+            if (window is null)
+            {
+                ShowMainWindow("devices");
+                ShowError("Mirror unavailable", error);
+            }
         }
 
         public static void ShowMainWindow(string page = "devices", string? serial = null)

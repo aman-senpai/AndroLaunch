@@ -87,7 +87,7 @@ final class MirrorControlsController: ObservableObject {
 
     // MARK: - Recording state
 
-    private var recordingProcess: Process?
+    private var recordingOperation: AdbBridge.Operation?
     private var recordingRemotePath: String?
     private var recordingDeviceID: String?
     private var isFinalizingRecording = false
@@ -380,15 +380,11 @@ final class MirrorControlsController: ObservableObject {
             lastError = MirrorControlsError.deviceOffline(device.name).errorDescription
             return
         }
-        guard let adbPath = adb.adbPath else {
-            lastError = MirrorControlsError.adbUnavailable.errorDescription
-            return
-        }
 
         statusMessage = "Capturing a screenshot…"
         lastError = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Self.captureScreenshot(adbPath: adbPath, deviceID: deviceID)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Self.captureScreenshot(deviceID: deviceID)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 switch result {
@@ -431,39 +427,10 @@ final class MirrorControlsController: ObservableObject {
             lastError = MirrorControlsError.deviceOffline(device.name).errorDescription
             return
         }
-        guard let adbPath = adb.adbPath else {
-            lastError = MirrorControlsError.adbUnavailable.errorDescription
-            return
-        }
-
         let stamp = MirrorCaptureNaming.timestamp(Date())
         let remotePath = "/sdcard/AndroLaunch-record-\(stamp).mp4"
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: adbPath)
-        task.arguments = [
-            "-s", deviceID, "shell", "screenrecord", "--time-limit", "180", remotePath,
-        ]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-
-        task.terminationHandler = { [weak self] process in
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            DispatchQueue.main.async {
-                self?.finalizeRecording(
-                    exitStatus: process.terminationStatus, output: output)
-            }
-        }
-
-        do {
-            try task.run()
-        } catch {
-            lastError = "Screen recording could not start: \(error.localizedDescription)"
-            return
-        }
-
-        recordingProcess = task
+        let operation = AdbBridge.Operation()
+        recordingOperation = operation
         recordingRemotePath = remotePath
         recordingDeviceID = deviceID
         recordingStartedAt = Date()
@@ -471,69 +438,62 @@ final class MirrorControlsController: ObservableObject {
         publishOptions()
         lastError = nil
         statusMessage = "Recording on \(device.name). It stops automatically after 3 minutes."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let output: String
+            do {
+                let result = try AdbBridge.shared.shellOutputSynchronously(
+                    serial: deviceID,
+                    command: "screenrecord --time-limit 180 \(remotePath)",
+                    timeout: 200, operation: operation)
+                output = result.combinedText
+            } catch {
+                output = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                self?.finalizeRecording(output: output)
+            }
+        }
     }
 
     private func stopRecording() {
         guard !isSavingRecording else { return }
         guard let deviceID = recordingDeviceID else { return }
-        guard let adbPath = adb.adbPath else {
-            lastError = MirrorControlsError.adbUnavailable.errorDescription
-            return
-        }
         statusMessage = "Stopping the recording…"
-        // Android finalizes the MP4 on SIGINT; `pkill` is the reliable way to
-        // reach the phone-side screenrecord from a local adb shell process.
-        Self.runADBAndWait(
-            adbPath: adbPath,
+        // Android finalizes the MP4 on SIGINT; pkill reaches the phone-side
+        // screenrecord through the in-process bridge (no adb executable).
+        adb.executeADBCommand(
             arguments: ["-s", deviceID, "shell", "pkill", "-INT", "screenrecord"]
-        ) { [weak self] _ in
+        ) { [weak self] _, _, _ in
             guard let self else { return }
-            // Some Android builds report success from `pkill` while refusing the
-            // signal (EPERM). If the local session is still alive a second later,
-            // try the PID-based signal too; the 3-minute screenrecord limit is the
-            // last resort.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self, let process = self.recordingProcess, process.isRunning else {
-                    return
-                }
-                Self.runADBAndWait(
-                    adbPath: adbPath,
+                guard let self, self.recordingOperation != nil else { return }
+                self.adb.executeADBCommand(
                     arguments: [
                         "-s", deviceID, "shell", "kill", "-2", "$(pidof screenrecord)",
-                    ]) { _ in }
+                    ]) { _, _, _ in }
             }
-            // If the local adb shell still never notices, terminate it after a
-            // grace period; the phone-side limit still finalizes the file and the
-            // pull below retries briefly while it settles.
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-                guard let self, let process = self.recordingProcess, process.isRunning else {
-                    return
-                }
-                process.terminate()
+                self?.recordingOperation?.cancel()
             }
         }
     }
 
-    private func finalizeRecording(exitStatus: Int32, output: String) {
+    private func finalizeRecording(output: String) {
         guard !isFinalizingRecording,
             let remotePath = recordingRemotePath,
-            let deviceID = recordingDeviceID,
-            let adbPath = adb.adbPath
+            let deviceID = recordingDeviceID
         else { return }
         isFinalizingRecording = true
         isSavingRecording = true
         let startedAt = recordingStartedAt ?? Date()
-
-        recordingProcess = nil
+        recordingOperation = nil
         recordingRemotePath = nil
         recordingDeviceID = nil
         recordingStartedAt = nil
         options.recording = false
         statusMessage = "Saving the recording…"
-
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Self.pullRecording(
-                adbPath: adbPath,
                 deviceID: deviceID,
                 remotePath: remotePath,
                 startedAt: startedAt)
@@ -559,6 +519,20 @@ final class MirrorControlsController: ObservableObject {
     // MARK: - Navigation
 
     func press(_ key: MirrorNavKey) {
+        if let host = MirrorWindowController.shared.activeEngineHost, host.state == 2 {
+            let handled: Bool
+            switch key.keycode {
+            case 3: handled = host.navigateHome()
+            case 4: handled = host.navigateBack()
+            case 187: handled = host.navigateRecents()
+            default: handled = false
+            }
+            if handled {
+                statusMessage = "Sent \(key.title)."
+                lastError = nil
+                return
+            }
+        }
         guard let deviceID else {
             lastError = MirrorControlsError.noDevice.errorDescription
             return
@@ -590,48 +564,30 @@ final class MirrorControlsController: ObservableObject {
         applyWorkItem?.cancel()
     }
 
-    // MARK: - Process helpers
+    // MARK: - Native capture helpers
 
-    /// Captures a PNG with `adb exec-out screencap -p`, saves it to the Desktop
-    /// under a unique timestamped name and copies it to the pasteboard.
+    /// Captures a PNG with the binary-safe `screencap -p` exec-out bridge call,
+    /// saves it to the Desktop under a unique timestamped name and copies it
+    /// to the pasteboard.
     private static func captureScreenshot(
-        adbPath: String, deviceID: String
+        deviceID: String
     ) -> Result<MirrorCaptureOutcome, MirrorControlsError> {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: adbPath)
-        process.arguments = ["-s", deviceID, "exec-out", "screencap", "-p"]
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
+        let data: Data
         do {
-            try process.run()
+            data = try AdbBridge.shared.execOutSynchronously(
+                serial: deviceID, command: "screencap -p", timeout: 30)
         } catch {
             return .failure(.screenshotFailed(error.localizedDescription))
-        }
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            let detail =
-                String(data: errorData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return .failure(.screenshotFailed(detail?.isEmpty == false ? detail! : "adb exited with \(process.terminationStatus)."))
         }
         guard data.count > 8 else {
             return .failure(.invalidScreenshot("adb returned no image data."))
         }
         let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         guard Array(data.prefix(8)) == pngMagic else {
-            // Known cause: Android 12+ screenshots can be HEIC/raw when a
-            // non-PNG format is forced; tell the user rather than saving junk.
             return .failure(
                 .invalidScreenshot(
                     "The phone returned data that isn't PNG. Update the phone or use screen recording instead."))
         }
-
         let fileManager = FileManager.default
         guard let desktop = fileManager.urls(for: .desktopDirectory, in: .userDomainMask).first,
             fileManager.fileExists(atPath: desktop.path)
@@ -647,8 +603,6 @@ final class MirrorControlsController: ObservableObject {
         } catch {
             return .failure(.screenshotFailed(error.localizedDescription))
         }
-
-        // Clipboard copy is a convenience, not a requirement.
         var copied = false
         if let image = NSImage(data: data), image.size.width > 0 {
             let pasteboard = NSPasteboard.general
@@ -663,38 +617,30 @@ final class MirrorControlsController: ObservableObject {
     }
 
     private static func pullRecording(
-        adbPath: String, deviceID: String, remotePath: String, startedAt: Date
+        deviceID: String, remotePath: String, startedAt: Date
     ) -> Result<URL, MirrorControlsError> {
         let fileManager = FileManager.default
         let temporaryURL = fileManager.temporaryDirectory
             .appendingPathComponent("AndroLaunch-record-\(UUID().uuidString).mp4")
         defer { try? fileManager.removeItem(at: temporaryURL) }
-
-        func pull() -> Int32 {
-            runAndWait(
-                executable: adbPath,
-                arguments: ["-s", deviceID, "pull", remotePath, temporaryURL.path])
+        func pull() -> Bool {
+            (try? AdbBridge.shared.pullSynchronously(
+                serial: deviceID, remote: remotePath, local: temporaryURL.path,
+                timeout: 120)) != nil
         }
-
-        var pullStatus = pull()
-        var fileSize =
-            (try? fileManager.attributesOfItem(atPath: temporaryURL.path)[.size] as? NSNumber)?
-            .intValue ?? 0
-        // A just-stopped screenrecord may still be finalizing the MP4; one short
-        // retry avoids saving a header-only file when the signal lands late.
-        if pullStatus == 0, fileSize < 10_000 {
+        var ok = pull()
+        func fileSize() -> Int {
+            (try? fileManager.attributesOfItem(atPath: temporaryURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        }
+        if ok, fileSize() < 10_000 {
             Thread.sleep(forTimeInterval: 1.5)
-            pullStatus = pull()
-            fileSize =
-                (try? fileManager.attributesOfItem(atPath: temporaryURL.path)[.size] as? NSNumber)?
-                .intValue ?? 0
+            ok = pull()
         }
-        guard pullStatus == 0, fileSize > 0 else {
+        guard ok, fileSize() > 0 else {
             return .failure(
                 .recordingPullFailed(
                     "The file is still on the phone at \(remotePath)."))
         }
-
         let moviesDirectory: URL
         if let movies = fileManager.urls(for: .moviesDirectory, in: .userDomainMask).first {
             moviesDirectory = movies
@@ -708,7 +654,6 @@ final class MirrorControlsController: ObservableObject {
         } catch {
             return .failure(.moviesUnavailable)
         }
-
         let existing = (try? fileManager.contentsOfDirectory(atPath: moviesDirectory.path)) ?? []
         let name = MirrorCaptureNaming.fileName(
             prefix: "AndroLaunch", date: startedAt, fileExtension: "mp4",
@@ -720,41 +665,14 @@ final class MirrorControlsController: ObservableObject {
             }
             try fileManager.moveItem(at: temporaryURL, to: destination)
         } catch {
-            // Cross-volume moves can fail; fall back to copy + remove.
             do {
                 try fileManager.copyItem(at: temporaryURL, to: destination)
             } catch {
                 return .failure(.recordingPullFailed(error.localizedDescription))
             }
         }
-
-        // Best-effort cleanup of the phone-side file.
-        _ = runAndWait(
-            executable: adbPath, arguments: ["-s", deviceID, "shell", "rm", "-f", remotePath])
+        _ = try? AdbBridge.shared.shellOutputSynchronously(
+            serial: deviceID, command: "rm -f \(remotePath)", timeout: 15)
         return .success(destination)
-    }
-
-    private static func runAndWait(executable: String, arguments: [String]) -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return -1
-        }
-        process.waitUntilExit()
-        return process.terminationStatus
-    }
-
-    private static func runADBAndWait(
-        adbPath: String, arguments: [String], completion: @escaping (Bool) -> Void
-    ) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let status = runAndWait(executable: adbPath, arguments: arguments)
-            DispatchQueue.main.async { completion(status == 0) }
-        }
     }
 }

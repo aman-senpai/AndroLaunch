@@ -86,7 +86,7 @@ struct SettingsFusionSection: View {
                         title: "Open Links on Mac",
                         subtitle: "Open links tapped in Frame Mode with your Mac browser.",
                         footnote:
-                            "Not available in this build: Frame Mode link interception needs a separate Scrcpy link bridge.",
+                            "Not available in this build: Frame Mode link interception needs a separate native link bridge.",
                         isOn: $preferences.openLinksOnMac,
                         disabled: true)
 
@@ -233,11 +233,9 @@ struct SettingsHardwareSection: View {
                     .padding(.leading, 54)
                     .padding(.trailing, HubMetric.rowPaddingH)
                     .padding(.bottom, 10)
-            } else if !store.isPreview, !camera.state.isScrcpyAvailable {
+            } else if !store.isPreview, !camera.state.isNativeAvailable {
                 HubNote(
-                    text:
-                        "scrcpy isn't installed. Install it with Homebrew (`brew install scrcpy`) "
-                        + "to preview the camera.",
+                    text: "The embedded mirror engine is unavailable in this build.",
                     icon: "info.circle")
                     .padding(.leading, 54)
                     .padding(.trailing, HubMetric.rowPaddingH)
@@ -245,6 +243,7 @@ struct SettingsHardwareSection: View {
             }
         }
     }
+
 }
 
 // MARK: - AI / Android Use
@@ -342,6 +341,9 @@ struct SettingsDevicesSection: View {
     /// status that would otherwise vary per Mac).
     var isPreview: Bool = false
 
+    @State private var isCopyingADBCommand = false
+    @State private var adbCommandStatus: String?
+
     private var launchAtLogin: LaunchAtLoginController { preferences.launchAtLogin }
 
     private var launchIsOn: Bool { isPreview ? true : launchAtLogin.state.isRequested }
@@ -414,6 +416,49 @@ struct SettingsDevicesSection: View {
                     HubValueRow(
                         title: "Simultaneous devices",
                         value: "Up to 5 devices")
+
+                    HubDivider()
+
+                    HubChevronRow(
+                        icon: "terminal",
+                        title: "ADB in Terminal",
+                        subtitle: "Use your installed adb with the devices connected to AndroLaunch. Port 5037 is used when free, so plain adb devices may already work; otherwise copy the setup command.",
+                        value: "Copy Setup Command",
+                        disabled: isPreview || isCopyingADBCommand,
+                        action: copyADBCommand)
+
+                    if let adbCommandStatus {
+                        HubNote(text: adbCommandStatus, icon: "info.circle")
+                            .padding(.horizontal, HubMetric.rowPaddingH)
+                            .padding(.bottom, 8)
+                    }
+                }
+            }
+        }
+    }
+
+    private func copyADBCommand() {
+        isCopyingADBCommand = true
+        adbCommandStatus = nil
+        AdbBridge.shared.start { result in
+            DispatchQueue.main.async {
+                isCopyingADBCommand = false
+                switch result {
+                case .success(let port):
+                    let clipboard = NSPasteboard.general
+                    clipboard.clearContents()
+                    let command =
+                        "export ADB_SERVER_SOCKET=\"$(cat \(AdbBridge.socketFileShellPath))\""
+                    let copied = clipboard.setString(command, forType: .string)
+                    if copied {
+                        adbCommandStatus = port == 5037
+                            ? "AndroLaunch owns the standard port 5037 — plain adb devices already works. The copied command is still safe and also works in scripts. Keep AndroLaunch open."
+                            : "Another adb server owns port 5037, so plain adb devices shows that server's list. Paste the copied command to use AndroLaunch's server on port \(port). Keep AndroLaunch open."
+                    } else {
+                        adbCommandStatus = "Could not copy the ADB setup command."
+                    }
+                case .failure(let error):
+                    adbCommandStatus = error.localizedDescription
                 }
             }
         }

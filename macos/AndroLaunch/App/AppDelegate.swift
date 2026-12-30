@@ -5,8 +5,9 @@
 //  Created by Aman Raj on 21/4/25.
 //
 
-import SwiftUI
 import AppKit
+import Darwin
+import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenuController: StatusMenuController?
@@ -14,6 +15,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The embedded adb server and every socket client must survive a peer
+        // closing mid-write. The AOSP patch deliberately avoids installing
+        // process-global handlers, so the host owns SIGPIPE disposition.
+        _ = signal(SIGPIPE, SIG_IGN)
+
         NSApp.setActivationPolicy(.accessory)
 
         // Headless modes must run before any window or service is created.
@@ -34,6 +40,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let container = DependencyContainer.shared
         statusMenuController = StatusMenuController(viewModel: container.menuViewModel)
 
+        // Start the embedded adb server up front so its discovery file exists
+        // for `adb devices` in Terminal from the moment the app is running.
+        AdbBridge.shared.start { _ in }
+
         // Continuity: watch for transports appearing/disappearing and fail over
         // between USB, Wi-Fi, Bonjour and user-added network addresses.
         let connectionCoordinator = ConnectionCoordinator.shared
@@ -52,6 +62,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A Glance board the user left enabled comes back with the app; it never
         // opens itself unless it was explicitly enabled.
         GlanceBoardController.shared.restoreIfEnabled()
+
+        // In-process mirror window (used by the app UI and by verification):
+        // opens the bundled engine against the connected device.
+        if CommandLine.arguments.contains("--open-mirror-engine") {
+            func openMirror() {
+                guard let device = container.menuViewModel.devices.first(where: { $0.isConnected }) else {
+                    NSLog("[MirrorEngine] waiting for connected device")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: openMirror)
+                    return
+                }
+                MirrorWindowController.shared.present(
+                    serial: device.id, displayName: device.name)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: openMirror)
+        }
 
         // Debug/manual launch helpers: open a surface immediately.
         if CommandLine.arguments.contains("--open-hub")
@@ -152,10 +177,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MirrorWindowController.shared.stop()
+        CameraController.shared.stopMicrophone()
+        CameraController.shared.stopPreview()
+
         // Tear down the presence timer and wake observer explicitly.
         connectionCoordinator?.stop()
         DependencyContainer.shared.adb.stopAllClipboardSync()
-        DependencyContainer.shared.scrcpyService.stopAll()
     }
 
     /// Clicking the Dock icon brings the one dashboard panel forward instead of

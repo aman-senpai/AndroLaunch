@@ -18,6 +18,8 @@ final class StatusMenuController: NSObject, NSSearchFieldDelegate {
     var manageCommandsWindow: NSWindow?
     var emulatorManagerWindow: NSWindow?
     var fileExplorerWindows: [String: NSWindow] = [:]
+    var shellWindows: [String: NSWindow] = [:]
+    var logcatWindows: [String: NSWindow] = [:]
     /// Feature-owned menu contributions, in display order.
     var sections: [MenuSectionProviding] = []
     /// Set when the device list or a section changed while the menu was on screen.
@@ -724,16 +726,10 @@ final class StatusMenuController: NSObject, NSSearchFieldDelegate {
                 message: "Connect an Android device to open its Finder mirror.")
             return
         }
-        FinderMirrorService.shared.refresh(deviceID: deviceID, scope: .userFiles) { result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let location):
-                    NSWorkspace.shared.activateFileViewerSelecting([location.fileURL])
-                case .failure(let error):
-                    AlertPresenter.showWarning(
-                        message:
-                            "Couldn't open the Finder mirror: \(error.localizedDescription)")
-                }
+        FinderMirrorService.shared.open(deviceID: deviceID, scope: .userFiles) { result in
+            if case .failure(let error) = result {
+                AlertPresenter.showWarning(
+                    message: "Couldn't open the Finder mirror: \(error.localizedDescription)")
             }
         }
     }

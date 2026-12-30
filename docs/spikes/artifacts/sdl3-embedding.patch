@@ -1,0 +1,152 @@
+--- sdl-pristine-full/src/video/cocoa/SDL_cocoawindow.m	2026-10-03 02:06:23
++++ sdl-3.4.18/src/video/cocoa/SDL_cocoawindow.m	2026-11-21 21:38:13
+@@ -1022,7 +1022,8 @@
+         [window setNextResponder:nil];
+     }
+     if ([view nextResponder] == self) {
+-        [view setNextResponder:nil];
++        // PATCH(AndroLaunch): restore the host's responder chain for embedded views
++        [view setNextResponder:view.superview];
+     }
+ }
+ 
+@@ -1247,6 +1248,18 @@
+     if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
+         // This gives us the correct viewport for a Retina-enabled view.
+         _data.viewport = [_data.sdlContentView convertRectToBacking:_data.viewport];
++    }
++
++    // PATCH(AndroLaunch): an embedded SDL window wraps a host-owned subview,
++    // not the NSWindow content view. The logical window size must be the
++    // subview bounds (the actual render surface), otherwise SDL_GetWindowSize()
++    // returns the whole window and scrcpy letterboxes against the wrong size,
++    // cropping the video on the right and bottom.
++    if ((window->flags & SDL_WINDOW_EXTERNAL)
++            && _data.sdlContentView != [nswindow contentView]) {
++        NSRect view_bounds = [_data.sdlContentView bounds];
++        w = (int)view_bounds.size.width;
++        h = (int)view_bounds.size.height;
+     }
+ 
+     ScheduleContextUpdates(_data);
+@@ -2316,8 +2329,15 @@
+             SDL_GlobalToRelativeForWindow(window, (int)rect.origin.x, (int)rect.origin.y, &x, &y);
+             window->x = x;
+             window->y = y;
+-            window->w = (int)rect.size.width;
+-            window->h = (int)rect.size.height;
++            if ((window->flags & SDL_WINDOW_EXTERNAL) && nsview != [nswindow contentView]) {
++                // PATCH(AndroLaunch): subview embedding - logical size is the view size
++                NSRect vb = [nsview bounds];
++                window->w = (int)vb.size.width;
++                window->h = (int)vb.size.height;
++            } else {
++                window->w = (int)rect.size.width;
++                window->h = (int)rect.size.height;
++            }
+         }
+ 
+         // Set up the listener after we create the view
+@@ -2550,7 +2570,11 @@
+         }
+ #endif // SDL_VIDEO_OPENGL_EGL
+ #endif // SDL_VIDEO_OPENGL_ES2
+-        [nswindow setContentView:nsview];
++        // PATCH(AndroLaunch): when wrapping an external window with a *subview*,
++        // do not make that subview the window content view.
++        if (!(window->flags & SDL_WINDOW_EXTERNAL) || nsview == [nswindow contentView]) {
++            [nswindow setContentView:nsview];
++        }
+ 
+         if (!SetupWindowData(_this, window, nswindow, nsview)) {
+             return false;
+@@ -2608,6 +2632,12 @@
+     @autoreleasepool {
+         SDL_CocoaWindowData *windata = (__bridge SDL_CocoaWindowData *)window->internal;
+         NSWindow *nswindow = windata.nswindow;
++
++        // PATCH(AndroLaunch): the host owns the position of embedded windows.
++        if (window->flags & SDL_WINDOW_EXTERNAL) {
++            return true;
++        }
++
+         NSRect rect = [nswindow contentRectForFrameRect:[nswindow frame]];
+         BOOL fullscreen = (window->flags & SDL_WINDOW_FULLSCREEN) ? YES : NO;
+         int x, y;
+@@ -2659,6 +2689,27 @@
+     @autoreleasepool {
+         SDL_CocoaWindowData *windata = (__bridge SDL_CocoaWindowData *)window->internal;
+         NSWindow *nswindow = windata.nswindow;
++
++        // PATCH(AndroLaunch): for external windows the host owns the native size.
++        // Track the requested logical size, refresh the viewport from the embedded
++        // view bounds and notify listeners, but never resize the host NSWindow.
++        if (window->flags & SDL_WINDOW_EXTERNAL) {
++            NSRect vb = [windata.sdlContentView bounds];
++            windata.viewport = vb;
++            if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
++                windata.viewport = [windata.sdlContentView convertRectToBacking:vb];
++            }
++            window->w = (int)vb.size.width;
++            window->h = (int)vb.size.height;
++            window->last_size_pending = false;
++            window->pending.w = window->w;
++            window->pending.h = window->h;
++            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
++            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
++                                (int)windata.viewport.size.width,
++                                (int)windata.viewport.size.height);
++            return;
++        }
+ 
+         if ([windata.listener isInFullscreenSpace] ||
+             [windata.listener isInFullscreenSpaceTransition]) {
+@@ -2746,6 +2797,13 @@
+     @autoreleasepool {
+         SDL_CocoaWindowData *windowData = ((__bridge SDL_CocoaWindowData *)window->internal);
+         NSWindow *nswindow = windowData.nswindow;
++
++        // PATCH(AndroLaunch): embedded windows are visible iff the host shows them.
++        if (window->flags & SDL_WINDOW_EXTERNAL) {
++            window->flags &= ~SDL_WINDOW_HIDDEN;
++            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_SHOWN, 0, 0);
++            return;
++        }
+         bool bActivate = SDL_GetHintBoolean(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, true);
+ 
+         if (![nswindow isMiniaturized]) {
+@@ -2783,6 +2841,13 @@
+ {
+     @autoreleasepool {
+         NSWindow *nswindow = ((__bridge SDL_CocoaWindowData *)window->internal).nswindow;
++
++        // PATCH(AndroLaunch): never order out the host window of an embedded view.
++        if (window->flags & SDL_WINDOW_EXTERNAL) {
++            window->flags |= SDL_WINDOW_HIDDEN;
++            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
++            return;
++        }
+         const BOOL waskey = [nswindow isKeyWindow];
+ 
+         /* orderOut has no effect on miniaturized windows, so close must be used to remove
+--- sdl-pristine-full/src/video/cocoa/SDL_cocoametalview.m	2026-10-03 02:06:23
++++ sdl-3.4.18/src/video/cocoa/SDL_cocoametalview.m	2026-11-21 21:38:03
+@@ -138,14 +138,16 @@
+ {
+     @autoreleasepool {
+         SDL_CocoaWindowData *data = (__bridge SDL_CocoaWindowData *)window->internal;
+-        NSView *view = data.nswindow.contentView;
++        // PATCH(AndroLaunch): attach the Metal view to the embedded view (SDL_CocoaWindowData.sdlContentView)
++        // instead of the NSWindow content view, so a foreign-window surface can be a subview.
++        NSView *view = data.sdlContentView ? data.sdlContentView : data.nswindow.contentView;
+         BOOL highDPI = (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) != 0;
+         BOOL opaque = (window->flags & SDL_WINDOW_TRANSPARENT) == 0;
+         Uint32 windowID = SDL_GetWindowID(window);
+         SDL3_cocoametalview *newview;
+         SDL_MetalView metalview;
+ 
+-        newview = [[SDL3_cocoametalview alloc] initWithFrame:view.frame
++        newview = [[SDL3_cocoametalview alloc] initWithFrame:[view bounds]
+                                                     highDPI:highDPI
+                                                    windowID:windowID
+                                                      opaque:opaque];

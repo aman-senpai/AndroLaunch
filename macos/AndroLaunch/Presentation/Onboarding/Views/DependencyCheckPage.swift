@@ -2,9 +2,10 @@
 //  DependencyCheckPage.swift
 //  AndroLaunch
 //
-//  First-run dependency setup, restyled on the Hub design system. The flow is
-//  unchanged from before: detect adb/scrcpy, offer a Homebrew install, allow a
-//  skip, and continue when both are resolved.
+//  First-run dependency setup, restyled on the Hub design system. A release
+//  build resolves adb/scrcpy from the app bundle and just reports them as
+//  included. Homebrew install and skip remain only as fallbacks for a build
+//  whose bundled tools are missing, and setup continues when both are resolved.
 //
 
 import SwiftUI
@@ -33,7 +34,11 @@ struct DependencyCheckPage: View {
         VStack(spacing: 18) {
             header
             cards
-            if !homebrewAvailable { homebrewNote }
+            if !homebrewAvailable
+                && (adbStatus.onboardingNeedsAction || scrcpyStatus.onboardingNeedsAction)
+            {
+                homebrewNote
+            }
             HubNote(
                 text:
                     "Both tools are free and open source. They run on this Mac; nothing is uploaded anywhere.",
@@ -76,17 +81,19 @@ struct DependencyCheckPage: View {
                 detail: "Talks to your phone over USB or Wi-Fi.",
                 icon: "terminal.fill",
                 status: adbStatus,
+                includedDetail: adbStatus.onboardingSourceDetail(for: .adb),
                 installTitle: "Install with Homebrew",
                 installEnabled: homebrewAvailable,
                 onInstall: actions.installADB,
                 onSkip: actions.skipADB)
 
             DependencySetupCard(
-                title: "scrcpy (Screen Copy)",
-                detail: "Powers screen mirroring, camera preview and app windows.",
+                title: "Mirror engine",
+                detail: "Embedded in AndroLaunch; powers screen mirroring, camera preview and app windows.",
                 icon: "display",
                 status: scrcpyStatus,
-                installTitle: "Install with Homebrew",
+                includedDetail: "Embedded mirror engine",
+                installTitle: "Re-check",
                 installEnabled: homebrewAvailable,
                 onInstall: actions.installScrcpy,
                 onSkip: actions.skipScrcpy)
@@ -96,7 +103,8 @@ struct DependencyCheckPage: View {
     private var homebrewNote: some View {
         HubNote(
             text:
-                "Homebrew isn't installed. Install it from brew.sh, then reopen AndroLaunch to set these up automatically.",
+                "Homebrew isn't installed. Reinstall AndroLaunch to restore its included tools, "
+                + "or install Homebrew from brew.sh and reopen the app.",
             icon: "info.circle")
     }
 
@@ -130,6 +138,8 @@ private struct DependencySetupCard: View {
     let detail: String
     let icon: String
     let status: DependencyStatus
+    /// "Included with AndroLaunch · adb 37.0.1" for bundled tools; nil otherwise.
+    let includedDetail: String?
     let installTitle: String
     let installEnabled: Bool
     let onInstall: () -> Void
@@ -152,6 +162,10 @@ private struct DependencySetupCard: View {
                     }
                     Spacer(minLength: 8)
                     badge
+                }
+
+                if let includedDetail {
+                    includedCaption(includedDetail)
                 }
 
                 if status.onboardingNeedsAction {
@@ -206,6 +220,23 @@ private struct DependencySetupCard: View {
             .fill(HubColor.stroke)
             .frame(height: 1)
             .padding(.top, 11)
+    }
+
+    /// Quiet "already included" line under the tool summary. Indented by the
+    /// icon tile width plus the row spacing so it reads as part of the title.
+    private func includedCaption(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "shippingbox.fill")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(HubColor.textTertiary)
+            Text(text)
+                .font(.hubCaption)
+                .foregroundStyle(HubColor.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 41)
+        .padding(.top, 7)
     }
 
     @ViewBuilder

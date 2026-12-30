@@ -145,9 +145,7 @@ auto-detected) and a repo-local `GRADLE_USER_HOME`, runs
 `./gradlew :app:assembleDebug`, and copies the APK to the path the macOS app
 bundles. The first build needs network access while Gradle downloads the Android
 Gradle Plugin, Kotlin and Compose; later builds are incremental. `local.properties`
-points at the SDK (`sdk.dir`); keep it local, not committed. The debug keystore in
-this directory signs local builds — keep the signing key stable so
-`adb install -r` updates instead of failing with `update_incompatible`.
+points at the SDK (`sdk.dir`); keep it local, not committed. Use `android/build.sh Release` for a non-debuggable APK. It stays unsigned without production credentials. See [release verification](../RELEASE.md) for signing and upgrade instructions.
 
 The Compose debug APK is ~9 MB (the previous View build was ~95 KB); this is the
 expected cost of the AndroidX/Compose runtime and material design library.

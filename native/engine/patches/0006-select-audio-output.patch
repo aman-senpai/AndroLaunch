@@ -1,0 +1,82 @@
+--- a/app/src/options.h
++++ b/app/src/options.h
+@@ -345,6 +345,7 @@
+     bool control;
+     bool video_playback;
+     bool audio_playback;
++    const char *audio_output_device;
+     bool turn_screen_off;
+     enum sc_key_inject_mode key_inject_mode;
+     bool window_aspect_ratio_lock;
+--- a/app/src/audio_player.h
++++ b/app/src/audio_player.h
+@@ -11,6 +11,7 @@
+ 
+ struct sc_audio_player {
+     struct sc_frame_sink frame_sink;
++    const char *output_device;
+ 
+     // The target buffering between the producer and the consumer. This value
+     // is directly use for compensation.
+@@ -32,6 +33,6 @@
+ 
+ void
+ sc_audio_player_init(struct sc_audio_player *ap, sc_tick target_buffering,
+-                     sc_tick audio_output_buffer);
++                     sc_tick audio_output_buffer, const char *output_device);
+ 
+ #endif
+--- a/app/src/audio_player.c
++++ b/app/src/audio_player.c
+@@ -103,7 +103,28 @@
+         .channels = nb_channels,
+     };
+ 
+-    ap->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
++    SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
++    if (ap->output_device) {
++        int count;
++        SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
++        device = 0;
++        for (int i = 0; devices && i < count; ++i) {
++            const char *name = SDL_GetAudioDeviceName(devices[i]);
++            if (name && !SDL_strcmp(name, ap->output_device)) {
++                device = devices[i];
++                break;
++            }
++        }
++        SDL_free(devices);
++        if (!device) {
++            LOGE("Audio output %s is unavailable", ap->output_device);
++            free(ap->aout_buffer);
++            sc_audio_regulator_destroy(&ap->audioreg);
++            return false;
++        }
++    }
++
++    ap->stream = SDL_OpenAudioDeviceStream(device,
+                                            &spec,
+                                            sc_audio_player_stream_callback, ap);
+     if (!ap->stream) {
+@@ -146,7 +167,8 @@
+ 
+ void
+ sc_audio_player_init(struct sc_audio_player *ap, sc_tick target_buffering,
+-                     sc_tick output_buffer_duration) {
++                     sc_tick output_buffer_duration, const char *output_device) {
++    ap->output_device = output_device;
+     ap->target_buffering_delay = target_buffering;
+     ap->output_buffer_duration = output_buffer_duration;
+ 
+--- a/app/src/scrcpy.c
++++ b/app/src/scrcpy.c
+@@ -936,7 +936,8 @@
+ 
+     if (options->audio_playback) {
+         sc_audio_player_init(&s->audio_player, options->audio_buffer,
+-                             options->audio_output_buffer);
++                             options->audio_output_buffer,
++                             options->audio_output_device);
+         sc_frame_source_add_sink(&s->audio_decoder.frame_source,
+                                  &s->audio_player.frame_sink);
+     }

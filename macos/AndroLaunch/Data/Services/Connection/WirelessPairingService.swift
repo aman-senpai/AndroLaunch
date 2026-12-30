@@ -146,7 +146,7 @@ final class WirelessPairingService: NSObject, ObservableObject {
             return
         }
         teardownDiscovery()
-        guard adb?.adbPath != nil else {
+        guard adb?.isEmbeddedADB == true else {
             qrPhase = .failed(message: Self.adbMissingMessage)
             return
         }
@@ -169,7 +169,7 @@ final class WirelessPairingService: NSObject, ObservableObject {
     /// in-app equivalent of `adb kill-server && adb start-server`, which
     /// resolves most persistent "protocol fault" pairing failures.
     func resetADBAndRegenerateQR() {
-        guard let adb, adb.adbPath != nil else {
+        guard let adb, adb.isEmbeddedADB else {
             qrPhase = .failed(message: Self.adbMissingMessage)
             return
         }
@@ -195,7 +195,7 @@ final class WirelessPairingService: NSObject, ObservableObject {
             return
         }
         teardownDiscovery()
-        guard adb?.adbPath != nil else {
+        guard adb?.isEmbeddedADB == true else {
             discoveryPhase = .failed(message: Self.adbMissingMessage)
             return
         }
@@ -228,7 +228,7 @@ final class WirelessPairingService: NSObject, ObservableObject {
                 message: [error.message, error.guidance].compactMap { $0 }.joined(separator: " "))
             return
         }
-        guard let adb, adb.adbPath != nil else {
+        guard let adb, adb.isEmbeddedADB else {
             pairPhase = .failure(message: Self.adbMissingMessage)
             return
         }
@@ -251,7 +251,7 @@ final class WirelessPairingService: NSObject, ObservableObject {
                 message: [error.message, error.guidance].compactMap { $0 }.joined(separator: " "))
             return
         }
-        guard let adb, adb.adbPath != nil else {
+        guard let adb, adb.isEmbeddedADB else {
             connectPhase = .failure(message: Self.adbMissingMessage)
             return
         }
@@ -277,7 +277,7 @@ final class WirelessPairingService: NSObject, ObservableObject {
     /// Drops one wireless transport from adb. Used by the "connected over Wi-Fi"
     /// rows in the IP-address tab.
     func disconnect(deviceID: String) {
-        guard let adb, adb.adbPath != nil else {
+        guard let adb, adb.isEmbeddedADB else {
             connectPhase = .failure(message: Self.adbMissingMessage)
             return
         }

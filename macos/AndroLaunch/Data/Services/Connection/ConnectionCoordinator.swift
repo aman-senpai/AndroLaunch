@@ -208,7 +208,7 @@ final class ConnectionCoordinator: ObservableObject {
     /// Requests a fresh `adb devices` pass. Coalesced: overlapping refreshes are
     /// never stacked, and a stale in-flight pass is abandoned by the timeout.
     func refreshPresence(force: Bool = false) {
-        guard isStarted, adb.adbPath != nil else { return }
+        guard isStarted, adb.isEmbeddedADB else { return }
         guard !isRefreshing else { return }
         let now = Date()
         if !force, now.timeIntervalSince(lastPresenceCheck) < 2 { return }

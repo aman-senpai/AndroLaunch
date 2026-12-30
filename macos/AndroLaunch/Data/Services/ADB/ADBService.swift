@@ -22,20 +22,22 @@ final class ADBService: ADBServiceProtocol {
     let error = PassthroughSubject<String?, Never>()
 
     // MARK: - Internal State
-    // MARK: - Internal State
-    private var currentADBPath: String?
-    var adbPath: String? { currentADBPath }
+    //
+    // Device detection, server startup, listing, mirror sessions and shells all
+    // run through the in-process adb library (`AdbBridge`) and mirror engine. No
+    // external `adb` or `scrcpy` executable exists anywhere in this service.
+    private let adbBridge = AdbBridge.shared
+    private var embeddedADBPort: Int32?
+    private var terminationObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
 
-    // State for managing scrcpy processes and error reporting
-    private var scrcpyErrorPipeHandlers: [String: Any] = [:]
-    private var scrcpyErrorOutputs: [String: String] = [:]
-    private var runningScrcpyProcesses: [String: Process] = [:]
-    private var clipboardSyncProcesses: [String: Process] = [:]  // Dedicated clipboard sync processes
+    /// Device communication runs inside this process; no adb executable is
+    /// required for detection, startup or device listing.
+    var adbPath: String? { AppConstants.embeddedADBLabel }
+    var isEmbeddedADB: Bool { AdbBridge.isLinked }
 
     // MARK: - Clipboard Sync State
     private var clipboardSyncDevices: Set<String> = []  // Mac -> Android enabled devices
-    private var clipboardReusingMirrorDevices: Set<String> = []  // Android -> Mac via an existing mirror
     private var clipboardTimer: Timer?
     private var lastClipboardChangeCount: Int = -1
     private var lastClipboardText: String?
@@ -48,171 +50,295 @@ final class ADBService: ADBServiceProtocol {
     // Store last published device list so disconnect can find all connection paths
     private var lastPublishedDevices: [AndroidDevice] = []
 
-    // MARK: - Executable Path Discovery
-
-    // Common system paths for ADB
-    private var systemADBPaths: [String] {
-        let bundled = Bundle.main.url(forResource: "adb", withExtension: nil)?.path
-        var paths: [String] = []
-        if let bundled { paths.append(bundled) }
-        paths.append(contentsOf: [
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
-            "/usr/bin/adb",
-            "\(NSHomeDirectory())/Documents/android/platform-tools/adb",
-            "\(NSHomeDirectory())/Library/Android/sdk/platform-tools/adb",
-            "/Library/Android/sdk/platform-tools/adb",
-        ])
-        return paths
-    }
-
-    // Common system paths for SCRCPY
-    private var scrcpyPaths: [String] {
-        [
-            "/opt/homebrew/bin/scrcpy",
-            "/usr/local/bin/scrcpy",
-            "\(NSHomeDirectory())/.local/bin/scrcpy",
-            "/Applications/scrcpy.app/Contents/MacOS/scrcpy",
-        ]
-    }
-
     // MARK: - Initialization
     init() {
+        // The embedded adb server owns a worker thread inside this process; join
+        // it on the way out so a terminated app leaves no server behind.
+        #if canImport(AppKit)
+            terminationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                AdbBridge.shared.stop()
+            }
+        #endif
     }
 
-    // MARK: - Private Helper: Execute Shell Command (For ADB commands like list, start-server, fetch packages)
+    deinit {
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
+        }
+    }
+
+    // MARK: - ADB command router
+    /// Runs one adb-style argument shape through `AdbBridge`. There is no
+    /// subprocess fallback: an unknown shape fails explicitly.
     /// Shared for feature extensions (clipboard, notifications, transfers).
     func executeADBCommand(
-        arguments: [String], path: String? = nil,
+        arguments: [String],
         completion: @escaping (Bool, String?, String?) -> Void
     ) {
-        guard let adbPath = path ?? currentADBPath else {
-            completion(false, nil, "ADB executable path not set.")
+        if executeWithInProcessADB(arguments: arguments, completion: completion) {
             return
         }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: adbPath)
-        task.arguments = arguments
-
-        let standardOutputPipe = Pipe()
-        let standardErrorPipe = Pipe()
-        task.standardOutput = standardOutputPipe
-        task.standardError = standardErrorPipe
-
-        // Use a background queue for the potentially long-running process
-        DispatchQueue.global(qos: .background).async {
-            do {
-                var env = ProcessInfo.processInfo.environment
-                if let javaHome = EnvironmentManager.shared.javaHome {
-                    env["JAVA_HOME"] = javaHome
-                    env["PATH"] = "\(javaHome)/bin:\(env["PATH"] ?? "")"
-                }
-                task.environment = env
-
-                try task.run()
-                task.waitUntilExit()
-
-                let outputData = standardOutputPipe.fileHandleForReading.readDataToEndOfFile()
-                let errorData = standardErrorPipe.fileHandleForReading.readDataToEndOfFile()
-
-                let output = String(data: outputData, encoding: .utf8)
-                let errorOutput = String(data: errorData, encoding: .utf8)
-
-                // Deliver the result back to the main thread
-                DispatchQueue.main.async {
-                    let success = task.terminationStatus == 0
-
-                    completion(success, output, errorOutput)
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    completion(false, nil, error.localizedDescription)
-                }
-            }
+        let shape = arguments.joined(separator: " ")
+        DispatchQueue.main.async {
+            completion(
+                false, nil,
+                "Unsupported in-process adb command: \(shape). No adb executable fallback is available.")
         }
     }
 
-    // MARK: - Private Helper: Find SCRCPY Executable
-    func findScrcpyPath() -> String? {
-        for path in scrcpyPaths {
-            if FileManager.default.fileExists(atPath: path)
-                && FileManager.default.isExecutableFile(atPath: path)
-            {
-                return path
+    // MARK: - In-process adb command router
+
+    /// Executes the adb argument shapes used by the app through `AdbBridge`.
+    /// Returns false when the shape is unknown so the caller fails explicitly.
+    private func executeWithInProcessADB(
+        arguments: [String],
+        completion: @escaping (Bool, String?, String?) -> Void
+    ) -> Bool {
+        func deliver(_ success: Bool, _ output: String?, _ error: String?) {
+            DispatchQueue.main.async { completion(success, output, error) }
+        }
+        func deliver(_ result: Result<String, AdbBridge.BridgeError>, output: String? = nil) {
+            switch result {
+            case .success(let value):
+                deliver(true, output ?? value, nil)
+            case .failure(let error):
+                deliver(false, output, error.localizedDescription)
             }
         }
-        return nil
+        func deliverVoid(_ result: Result<Void, AdbBridge.BridgeError>) {
+            switch result {
+            case .success:
+                deliver(true, nil, nil)
+            case .failure(let error):
+                deliver(false, nil, error.localizedDescription)
+            }
+        }
+
+        guard let first = arguments.first else { return false }
+
+        if arguments == ["start-server"] {
+            adbBridge.start { result in
+                switch result {
+                case .success: deliver(true, nil, nil)
+                case .failure(let error): deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        }
+        if arguments == ["kill-server"] {
+            // The in-process server is owned by the app; a caller's kill/start
+            // pairing must not tear it down. Report success without a process.
+            deliver(true, nil, nil)
+            return true
+        }
+        if first == "devices" {
+            adbBridge.devices { result in
+                switch result {
+                case .success(let output):
+                    deliver(true, "List of devices attached\n" + output, nil)
+                case .failure(let error):
+                    deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        }
+        if first == "connect", arguments.count >= 2 {
+            adbBridge.hostCommand("connect:\(arguments[1])") { deliver($0) }
+            return true
+        }
+        if first == "disconnect", arguments.count >= 2 {
+            adbBridge.hostCommand("disconnect:\(arguments[1])") { deliver($0) }
+            return true
+        }
+        if first == "disconnect" {
+            adbBridge.hostCommand("disconnect:") { deliver($0) }
+            return true
+        }
+        if first == "pair", arguments.count >= 3 {
+            adbBridge.hostCommand("pair:\(arguments[2]):\(arguments[1])") { deliver($0) }
+            return true
+        }
+        if first == "mdns", arguments.count >= 2 {
+            let service = "mdns:" + arguments.dropFirst().joined(separator: ":")
+            adbBridge.hostCommand(service) { deliver($0) }
+            return true
+        }
+
+        guard first == "-s", arguments.count >= 3 else { return false }
+        let serial = arguments[1]
+        let rest = Array(arguments.dropFirst(2))
+        guard let command = rest.first else { return false }
+
+        switch command {
+        case "shell":
+            let shellCommand = rest.dropFirst().joined(separator: " ")
+            guard !shellCommand.isEmpty else { return false }
+            adbBridge.shell(serial: serial, command: shellCommand) { result in
+                switch result {
+                case .success(let output): deliver(true, output, nil)
+                case .failure(let error): deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        case "push":
+            guard rest.count >= 3 else { return false }
+            adbBridge.push(serial: serial, local: rest[1], remote: rest[2]) {
+                deliverVoid($0)
+            }
+            return true
+        case "pull":
+            guard rest.count >= 3 else { return false }
+            adbBridge.pull(serial: serial, remote: rest[1], local: rest[2]) {
+                deliverVoid($0)
+            }
+            return true
+        case "install":
+            guard let apk = rest.last, apk.hasSuffix(".apk") else { return false }
+            adbBridge.install(serial: serial, apkPath: apk) { result in
+                switch result {
+                case .success:
+                    // Callers key off adb's success line; the native installer
+                    // reports success by result code only.
+                    deliver(true, "Success", nil)
+                case .failure(let error):
+                    deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        case "uninstall":
+            guard rest.count >= 2 else { return false }
+            adbBridge.shell(serial: serial, command: "pm uninstall \(rest[1])") { result in
+                switch result {
+                case .success(let output):
+                    let ok = output.contains("Success")
+                    deliver(ok, output, ok ? nil : output)
+                case .failure(let error):
+                    deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        case "forward":
+            if rest.count >= 2, rest[1] == "--remove" {
+                guard rest.count >= 3 else { return false }
+                adbBridge.forwardRemove(serial: serial, local: rest[2]) { deliverVoid($0) }
+                return true
+            }
+            guard rest.count >= 3 else { return false }
+            adbBridge.forward(serial: serial, local: rest[1], remote: rest[2]) { result in
+                switch result {
+                case .success(let resolved): deliver(true, resolved, nil)
+                case .failure(let error): deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        case "reverse":
+            if rest.count >= 2, rest[1] == "--remove" {
+                guard rest.count >= 3 else { return false }
+                adbBridge.reverseRemove(serial: serial, remote: rest[2]) { deliverVoid($0) }
+                return true
+            }
+            guard rest.count >= 3 else { return false }
+            adbBridge.reverse(serial: serial, remote: rest[1], local: rest[2]) { result in
+                switch result {
+                case .success(let resolved): deliver(true, resolved, nil)
+                case .failure(let error): deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        case "reboot":
+            // `adb reboot [mode]` is a transport request; the embedded backend
+            // exposes shells, and `shell reboot <mode>` reaches the same init
+            // service without an executable.
+            let mode = rest.dropFirst().joined(separator: " ")
+            let command = mode.isEmpty ? "reboot" : "reboot \(mode)"
+            adbBridge.shell(serial: serial, command: command) { result in
+                switch result {
+                case .success: deliver(true, nil, nil)
+                case .failure(let error): deliver(false, nil, error.localizedDescription)
+                }
+            }
+            return true
+        default:
+            return false
+        }
     }
 
-    // MARK: - ADB Path Discovery
+    // MARK: - ADB Backend Discovery
 
+    /// Reports the backend used for device communication. Always the
+    /// human-readable token for the in-process library; there is no executable.
     func detectADBPath() -> String? {
-        for path in systemADBPaths {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                return path
-            }
-        }
-        return nil
+        AppConstants.embeddedADBLabel
     }
 
     func findADB() {
-        if let path = detectADBPath() {
-            currentADBPath = path
-            error.send(nil)
-            startADBDaemon()
-            return
-        }
-        let notFoundError = "ADB not found. Install Android Platform Tools."
-        error.send(notFoundError)
-        devices.send([])
-        currentADBPath = nil
+        error.send(nil)
+        startADBDaemon()
     }
 
     func startADBDaemon() {
-        guard let adbPath = currentADBPath else {
-            error.send("Cannot start daemon, ADB path not set.")
-            return
-        }
-        // Use executeADBCommand for the standard ADB start-server command
-        executeADBCommand(arguments: ["start-server"], path: adbPath) {
-            [weak self] success, _, errorOutput in
+        adbBridge.start { [weak self] result in
             guard let self else { return }
-            if success {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self.listDevices()
+            switch result {
+            case .success(let port):
+                let firstStart = self.embeddedADBPort == nil
+                self.embeddedADBPort = port
+                if firstStart {
+                    #if DEBUG
+                        NSLog("[ADBService] in-process adb ready on 127.0.0.1:%d", port)
+                    #endif
+                    self.scheduleStartupDeviceDiscovery()
                 }
-            } else {
-                self.error.send(errorOutput ?? "ADB daemon failed to start")
-                self.devices.send([])
+            case .failure(let bridgeError):
+                DispatchQueue.main.async {
+                    self.error.send(bridgeError.localizedDescription)
+                    self.devices.send([])
+                }
+            }
+        }
+    }
+
+    /// A freshly started in-process server discovers mDNS/TLS transports
+    /// asynchronously. Poll a few times so the first menu build is not stuck on
+    /// an empty list when a Wi-Fi device is already connected.
+    private func scheduleStartupDeviceDiscovery() {
+        for delay in stride(from: 0.4, through: 60.0, by: 2.5) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.lastPublishedDevices.isEmpty else { return }
+                self.listDevices()
             }
         }
     }
 
     // MARK: - Device Listing
     func listDevices() {
-        guard currentADBPath != nil else {
-            error.send("ADB path not set, cannot list devices.")
-            devices.send([])
-            return
-        }
-        // Use executeADBCommand for the standard ADB devices command
-        executeADBCommand(arguments: ["devices", "-l"]) {
-            [weak self] success, output, errorOutput in
+        adbBridge.devices { [weak self] result in
             guard let self else { return }
-            if success {
-                // Move parsing to background to avoid blocking main thread with sync ADB calls
+            switch result {
+            case .success(let output):
+                // Parsing performs per-device property shells; keep it off main.
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let devices = self.parseDevices(from: output ?? "")
+                    let devices = self.parseDevices(from: output)
+                    #if DEBUG
+                        NSLog(
+                            "[ADBService] in-process adb discovered %d device(s)",
+                            devices.count)
+                    #endif
 
                     DispatchQueue.main.async {
                         self.lastPublishedDevices = devices
                         self.devices.send(devices)
                     }
                 }
-            } else {
-                self.error.send(errorOutput ?? "Device listing failed")
-                self.devices.send([])
+            case .failure(let bridgeError):
+                DispatchQueue.main.async {
+                    self.error.send(bridgeError.localizedDescription)
+                    self.devices.send([])
+                }
             }
         }
     }
@@ -357,132 +483,57 @@ final class ADBService: ADBServiceProtocol {
 
     // MARK: - App Listing
     func fetchApps(for deviceID: String) {
-        guard let scrcpyPath = findScrcpyPath() else {
-            error.send("SCRCPY executable not found. Please install scrcpy.")
+        // App listing is a scrcpy-server mode, not the scrcpy client. Push the
+        // bundled server jar and run it through the in-process adb shell; no
+        // scrcpy process (and therefore no external adb server) is spawned.
+        guard let serverPath = BundledTools.scrcpyServerPath else {
+            error.send(
+                "The bundled scrcpy server is missing from this build. Reinstall AndroLaunch to restore it."
+            )
+            apps.send((deviceID, []))
             return
         }
 
-        // Sanitize deviceID
         var cleanDeviceID = deviceID
         if cleanDeviceID.contains(".:") {
             cleanDeviceID = cleanDeviceID.replacingOccurrences(of: ".:", with: ":")
         }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: scrcpyPath)
-        task.arguments = ["--serial", cleanDeviceID, "--list-apps"]
-
-        if let adbPath = currentADBPath {
-            var env = ProcessInfo.processInfo.environment
-            env["ADB"] = adbPath
-
-            if let javaHome = EnvironmentManager.shared.javaHome {
-                env["JAVA_HOME"] = javaHome
-                env["PATH"] =
-                    "\(javaHome)/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-            } else {
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-            }
-
-            task.environment = env
-        }
-
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        let serverVersion = BundledTools.manifest.scrcpyServer ?? "5.0.1"
+        let remoteServer = "/data/local/tmp/scrcpy-server.jar"
+        let command =
+            "CLASSPATH=\(remoteServer) app_process / com.genymobile.scrcpy.Server "
+            + "\(serverVersion) log_level=info list_apps=true"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let maxRetries = 3
-            var lastOutput = ""
-            var lastExitCode: Int32 = 0
-
-            for attempt in 1...maxRetries {
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: scrcpyPath)
-                task.arguments = ["--serial", cleanDeviceID, "--list-apps"]
-
-                if let adbPath = self.currentADBPath {
-                    var env = ProcessInfo.processInfo.environment
-                    env["ADB"] = adbPath
-                    if let javaHome = EnvironmentManager.shared.javaHome {
-                        env["JAVA_HOME"] = javaHome
-                        env["PATH"] =
-                            "\(javaHome)/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-                    } else {
-                        env["PATH"] =
-                            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-                    }
-                    task.environment = env
-                }
-
-                let outputPipe = Pipe()
-                let errorPipe = Pipe()
-                task.standardOutput = outputPipe
-                task.standardError = errorPipe
-
-                do {
-                    // Timeout watchdog
-                    let timeoutWorkItem = DispatchWorkItem { task.terminate() }
-                    DispatchQueue.global().asyncAfter(
-                        deadline: .now() + 30, execute: timeoutWorkItem)
-
-                    try task.run()
-                    task.waitUntilExit()
-                    timeoutWorkItem.cancel()
-
-                    let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: outputData, encoding: .utf8) ?? ""
-                    let errorOutput = String(data: errorData, encoding: .utf8) ?? ""
-                    let combinedOutput = output + "\n" + errorOutput
-                    lastOutput = combinedOutput
-                    lastExitCode = task.terminationStatus
-
-                    if task.terminationStatus == 0 {
-                        let apps = self.parseScrcpyApps(from: combinedOutput)
-                        DispatchQueue.main.async {
-                            self.apps.send((deviceID, apps))
-                        }
-                        if apps.isEmpty
-                            && !combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .isEmpty
-                        {
-                            print(
-                                "[ADBService] fetchApps: No apps found in output: \(combinedOutput)"
-                            )
-                        }
-                        return
-                    }
-
-                    if task.terminationStatus == 15 {
-                        print("[ADBService] fetchApps timed out (attempt \(attempt)/\(maxRetries))")
-                    } else {
-                        print(
-                            "[ADBService] fetchApps failed (attempt \(attempt)/\(maxRetries), code \(task.terminationStatus)). Output:\n\(combinedOutput)"
+            self.adbBridge.push(
+                serial: cleanDeviceID, local: serverPath, remote: remoteServer
+            ) { result in
+                switch result {
+                case .failure(let error):
+                    DispatchQueue.main.async {
+                        self.error.send(
+                            "Failed to stage scrcpy-server for \(deviceID): \(error.localizedDescription)"
                         )
+                        self.apps.send((deviceID, []))
                     }
-
-                    if attempt < maxRetries {
-                        Thread.sleep(forTimeInterval: 2.0)
-                    }
-                } catch {
-                    print(
-                        "[ADBService] fetchApps error (attempt \(attempt)/\(maxRetries)): \(error.localizedDescription)"
-                    )
-                    if attempt < maxRetries {
-                        Thread.sleep(forTimeInterval: 2.0)
+                case .success:
+                    self.adbBridge.shell(serial: cleanDeviceID, command: command) {
+                        result in
+                        DispatchQueue.main.async {
+                            switch result {
+                            case .success(let output):
+                                let apps = self.parseScrcpyApps(from: output)
+                                self.apps.send((deviceID, apps))
+                            case .failure(let error):
+                                self.error.send(
+                                    "Failed to fetch apps for \(deviceID): \(error.localizedDescription)"
+                                )
+                                self.apps.send((deviceID, []))
+                            }
+                        }
                     }
                 }
-            }
-
-            // All retries exhausted
-            DispatchQueue.main.async {
-                self.error.send(
-                    "Failed to fetch apps for \(deviceID). Scrcpy exited with code \(lastExitCode) after \(maxRetries) attempts."
-                )
-                self.apps.send((deviceID, []))
             }
         }
     }
@@ -527,29 +578,8 @@ final class ADBService: ADBServiceProtocol {
         return apps.sorted { $0.name < $1.name }
     }
 
-    private func executeADBCommandSync(arguments: [String]) throws -> String {
-        guard let adbPath = currentADBPath else {
-            throw NSError(
-                domain: "ADBService", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "ADB path not set"])
-        }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: adbPath)
-        task.arguments = arguments
-
-        let outputPipe = Pipe()
-        task.standardOutput = outputPipe
-
-        try task.run()
-        task.waitUntilExit()
-
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: outputData, encoding: .utf8) ?? ""
-    }
-
     /// Fetch serial, android version, API level, battery level, and charging status
-    /// in a single ADB shell call to avoid spawning multiple processes.
+    /// in a single in-process ADB shell call.
     private struct DeviceProperties {
         var serialNumber: String?
         var androidVersion: String?
@@ -563,9 +593,7 @@ final class ADBService: ADBServiceProtocol {
         do {
             let cmd =
                 "getprop ro.serialno; getprop ro.build.version.release; getprop ro.build.version.sdk; dumpsys battery"
-            let output = try executeADBCommandSync(arguments: [
-                "-s", deviceID, "shell", cmd,
-            ])
+            let output = try adbBridge.shellSynchronously(serial: deviceID, command: cmd)
             let lines = output.components(separatedBy: .newlines)
 
             // Line 0: serial number
@@ -609,287 +637,9 @@ final class ADBService: ADBServiceProtocol {
         return props
     }
 
-    // MARK: - App Launching & Mirroring (using SCRCPY)
-    func launchApp(
-        packageID: String, deviceID: String, appName: String?, deviceName: String?,
-        audioEnabled: Bool, resolution: Int, clipboardEnabled: Bool, flexDisplay: Bool,
-        useVirtualDisplay: Bool
-    ) {
-        guard let adbPath = currentADBPath else {
-            let errorMessage = "ADB executable path not set. Cannot launch app with scrcpy."
-            error.send(errorMessage)
-            findADB()
-            return
-        }
+    // MARK: - Mirroring (in-process engine)
 
-        guard let scrcpyPath = findScrcpyPath() else {
-            let errorMessage = """
-                SCRCPY executable not found.
-                Please install scrcpy (e.g., `brew install scrcpy` on macOS).
-                """
-            error.send(errorMessage)
-            #if canImport(AppKit)
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "SCRCPY Not Found"
-                    alert.informativeText =
-                        errorMessage
-                        + "\n\nCommon installation method on macOS:\nOpen Terminal and run: `brew install scrcpy`"
-                    alert.addButton(withTitle: "OK")
-                    alert.addButton(withTitle: "Install with Homebrew")
-                    alert.alertStyle = .warning
-                    let response = alert.runModal()
-                    if response == .alertSecondButtonReturn {
-                        let command =
-                            "clear; echo 'Installing scrcpy via Homebrew...'; brew install scrcpy; echo 'Done! Close this window and try again.'"
-                        let scriptSource =
-                            "tell application \"Terminal\" to activate\ntell application \"Terminal\" to do script \"\(command)\""
-                        if let script = NSAppleScript(source: scriptSource) {
-                            var error: NSDictionary?
-                            script.executeAndReturnError(&error)
-                        }
-                    }
-                }
-            #endif
-            return
-        }
-
-        // Sanitize deviceID (remove trailing dot from hostname if present)
-        var cleanDeviceID = deviceID
-        if cleanDeviceID.contains(".:") {
-            cleanDeviceID = cleanDeviceID.replacingOccurrences(of: ".:", with: ":")
-        }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: scrcpyPath)
-        var args = [
-            "--serial", cleanDeviceID,
-            "--window-title", "\(deviceName ?? deviceID) - \(appName ?? packageID)",
-            "--start-app", packageID,
-            "--audio-output-buffer=10",
-        ]
-
-        if useVirtualDisplay {
-            // An app gets a window of its own on a scrcpy virtual display. Avoided on
-            // Android 12-13, where that crashes SystemUI and locks the device.
-            args.append("--new-display")
-            if flexDisplay {
-                args.append("--flex-display")
-                args.append("--audio-bit-rate=16M")
-            } else {
-                args.append("-m")
-                args.append("\(resolution)")
-                args.append("--audio-bit-rate=10000")
-            }
-        } else {
-            // Mirror the main display with the app in the foreground instead
-            args.append("-m")
-            args.append("\(resolution)")
-            args.append("--audio-bit-rate=10000")
-        }
-
-        if !audioEnabled {
-            args.append("--no-audio")
-        }
-
-        if !clipboardEnabled {
-            args.append("--no-clipboard-autosync")
-        }
-
-        // --keyboard=aoa only works over USB
-        // Check for IP:Port format OR mDNS service names (containing _tcp or _udp)
-        let isWireless =
-            cleanDeviceID.contains(":") || cleanDeviceID.contains("_tcp")
-            || cleanDeviceID.contains("_udp")
-
-        let isEmulator = cleanDeviceID.lowercased().hasPrefix("emulator-")
-
-        if !isWireless && !isEmulator {
-            args.append("--keyboard=aoa")
-        }
-
-        task.arguments = args
-
-        var env = ProcessInfo.processInfo.environment
-        env["ADB"] = adbPath
-
-        if let javaHome = EnvironmentManager.shared.javaHome {
-            env["JAVA_HOME"] = javaHome
-            env["PATH"] =
-                "\(javaHome)/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        } else {
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        }
-
-        task.environment = env
-
-        let errorPipe = Pipe()
-        task.standardError = errorPipe
-        let errorFileHandle = errorPipe.fileHandleForReading
-        scrcpyErrorOutputs[deviceID] = ""  // Initialize error output storage for this device
-
-        if let obs = scrcpyErrorPipeHandlers.removeValue(forKey: deviceID) as? NSObjectProtocol {
-            NotificationCenter.default.removeObserver(obs)
-        }
-
-        // Add an observer for data available on the error pipe
-        let observer = NotificationCenter.default.addObserver(
-            forName: FileHandle.readCompletionNotification, object: errorFileHandle, queue: nil
-        ) { [weak self] notification in
-            guard let self else { return }
-            if let data = notification.userInfo?[FileHandle.readCompletionNotification] as? Data,
-                !data.isEmpty
-            {
-                if let output = String(data: data, encoding: .utf8) {
-                    // Append collected output
-                    self.scrcpyErrorOutputs[deviceID, default: ""] += output
-                }
-                errorFileHandle.readInBackgroundAndNotify()
-            } else {
-                // Clean up the observer for this device
-                if let obs = self.scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                    as? NSObjectProtocol
-                {
-                    NotificationCenter.default.removeObserver(obs)
-                }
-            }
-        }
-        scrcpyErrorPipeHandlers[deviceID] = observer
-        errorFileHandle.readInBackgroundAndNotify()  // Start the first read
-
-        // --- Run the Process ---
-        do {
-            try task.run()
-            // Store the process reference
-            runningScrcpyProcesses[deviceID] = task
-
-        } catch {
-            // Error launching the process itself (e.g., scrcpy path invalid, permissions)
-            let errorMessage =
-                "Failed to launch SCRCPY process for \(deviceID): \(error.localizedDescription)"
-            self.error.send(errorMessage)
-
-            // Clean up error pipe reader if the process didn't even start
-            if let obs = self.scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                as? NSObjectProtocol
-            {
-                NotificationCenter.default.removeObserver(obs)
-            }
-            scrcpyErrorOutputs[deviceID] = nil  // Clear collected output
-
-            #if canImport(AppKit)
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Launch Failed"
-                    alert.informativeText = errorMessage
-                    alert.addButton(withTitle: "OK")
-                    alert.alertStyle = .critical
-                    alert.runModal()
-                }
-
-            #endif
-        }
-    }
-
-    func launchCamera(deviceID: String, facing: CameraFacing) {
-        guard let adbPath = currentADBPath else {
-            let errorMessage = "ADB executable path not set. Cannot launch camera with scrcpy."
-            error.send(errorMessage)
-            findADB()
-            return
-        }
-
-        guard let scrcpyPath = findScrcpyPath() else {
-            let errorMessage = "SCRCPY executable not found. Please install scrcpy."
-            error.send(errorMessage)
-            showScrcpyErrorAlert(errorMessage: errorMessage)
-            return
-        }
-
-        // Sanitize deviceID
-        var cleanDeviceID = deviceID
-        if cleanDeviceID.contains(".:") {
-            cleanDeviceID = cleanDeviceID.replacingOccurrences(of: ".:", with: ":")
-        }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: scrcpyPath)
-
-        var args = [
-            "--serial", cleanDeviceID,
-            "--video-source=camera",
-            "--camera-facing=\(facing.rawValue)",
-            "--camera-size=1280x720",
-            "--window-title", "\(facing.rawValue.capitalized) Camera - \(cleanDeviceID)",
-        ]
-
-        args.append("--no-audio")
-
-        task.arguments = args
-
-        var env = ProcessInfo.processInfo.environment
-        env["ADB"] = adbPath
-
-        if let javaHome = EnvironmentManager.shared.javaHome {
-            env["JAVA_HOME"] = javaHome
-            env["PATH"] =
-                "\(javaHome)/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        } else {
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        }
-
-        task.environment = env
-
-        let errorPipe = Pipe()
-        task.standardError = errorPipe
-        let errorFileHandle = errorPipe.fileHandleForReading
-        scrcpyErrorOutputs[deviceID] = ""
-
-        if let obs = scrcpyErrorPipeHandlers.removeValue(forKey: deviceID) as? NSObjectProtocol {
-            NotificationCenter.default.removeObserver(obs)
-        }
-
-        let observer = NotificationCenter.default.addObserver(
-            forName: FileHandle.readCompletionNotification, object: errorFileHandle, queue: nil
-        ) { [weak self] notification in
-            guard let self else { return }
-            if let data = notification.userInfo?[FileHandle.readCompletionNotification] as? Data,
-                !data.isEmpty
-            {
-                if let output = String(data: data, encoding: .utf8) {
-                    self.scrcpyErrorOutputs[deviceID, default: ""] += output
-                }
-                errorFileHandle.readInBackgroundAndNotify()
-            } else {
-                if let obs = self.scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                    as? NSObjectProtocol
-                {
-                    NotificationCenter.default.removeObserver(obs)
-                }
-            }
-        }
-        scrcpyErrorPipeHandlers[deviceID] = observer
-        errorFileHandle.readInBackgroundAndNotify()
-
-        do {
-            try task.run()
-            runningScrcpyProcesses[deviceID] = task
-        } catch {
-            let errorMessage =
-                "Failed to launch camera for \(deviceID): \(error.localizedDescription)"
-            self.error.send(errorMessage)
-            if let obs = self.scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                as? NSObjectProtocol
-            {
-                NotificationCenter.default.removeObserver(obs)
-            }
-            scrcpyErrorOutputs[deviceID] = nil
-            showScrcpyErrorAlert(errorMessage: errorMessage)
-        }
-    }
-
-    // MARK: - Optional Mirroring Function
-    // Mirrors the entire device screen using scrcpy (without launching a specific app)
+    /// Mirrors the entire device screen using the in-process engine.
     func mirrorDevice(
         deviceID: String, deviceName: String?, audioEnabled: Bool, clipboardEnabled: Bool,
         maxSize: Int?, maxFPS: Int?, bitRate: Int?, orientation: String?, borderless: Bool,
@@ -919,33 +669,138 @@ final class ADBService: ADBServiceProtocol {
             recordPath: nil)
     }
 
+    /// Native adapter for the repository's app-window entry point. Routes
+    /// through the shared native mirror window; the in-process engine runs
+    /// one session at a time, so an active session is not pre-empted.
+    func launchApp(
+        packageID: String, deviceID: String, appName: String?, deviceName: String?,
+        audioEnabled: Bool, resolution: Int, clipboardEnabled: Bool, flexDisplay: Bool,
+        useVirtualDisplay: Bool
+    ) {
+        guard !MirrorWindowController.shared.isPresenting,
+            !CameraController.shared.isPreviewing,
+            AppWindowController.shared.openWindows.isEmpty,
+            activeMirrorSession == nil
+        else {
+            error.send(
+                "A mirror window is already open. Close it before opening an app window.")
+            return
+        }
+        var configuration = MirrorSessionConfiguration()
+        configuration.windowTitle =
+            "\(appName?.isEmpty == false ? appName! : packageID) — \(deviceName ?? deviceID)"
+        configuration.maxSize = max(0, resolution)
+        configuration.audio = audioEnabled
+        configuration.clipboardAutosync = clipboardEnabled
+        configuration.startApp = packageID
+        if useVirtualDisplay {
+            configuration.newDisplay = ""
+            configuration.flexDisplay = flexDisplay
+        }
+        let accepted = MirrorWindowController.shared.present(
+            serial: deviceID, displayName: deviceName, configuration: configuration)
+        if !accepted {
+            error.send(
+                "The in-process engine couldn't open this app window. Close any other mirror window and try again.")
+        }
+    }
+
+    func launchCamera(deviceID: String, facing: CameraFacing) {
+        mirrorCamera(
+            deviceID: deviceID, deviceName: nil, audioEnabled: false,
+            facing: facing.rawValue, fps: 30, size: 1280, bitRate: 12,
+            orientation: nil, aspectRatio: nil)
+    }
+
+    /// Native adapter for the repository's camera entry point. `size` is a
+    /// max dimension (mirroring `maxSize`), translated to the engine's
+    /// `cameraSize` WxH form; `bitRate` is in Mbps and the engine takes
+    /// bits per second.
+    func mirrorCamera(
+        deviceID: String, deviceName: String?, audioEnabled: Bool, facing: String?, fps: Int?,
+        size: Int?, bitRate: Int?, orientation: String?, aspectRatio: String?
+    ) {
+        guard !MirrorWindowController.shared.isPresenting,
+            !CameraController.shared.isPreviewing,
+            AppWindowController.shared.openWindows.isEmpty,
+            activeMirrorSession == nil
+        else {
+            error.send(
+                "A mirror window is already open. Close it before previewing the camera.")
+            return
+        }
+        let facingValue: String? = {
+            guard let facing else { return nil }
+            let normalized = facing.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard normalized != "auto", !normalized.isEmpty else { return nil }
+            return normalized
+        }()
+        let aspectValue: String? = {
+            guard let aspectRatio else { return nil }
+            let normalized = aspectRatio.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard normalized.lowercased() != "auto", !normalized.isEmpty else { return nil }
+            return normalized
+        }()
+        var configuration = MirrorSessionConfiguration()
+        configuration.windowTitle = "AndroLaunch Camera - \(deviceID)"
+        configuration.videoSource = .camera
+        configuration.audio = audioEnabled
+        configuration.clipboardAutosync = false
+        configuration.maxSize = max(0, size ?? 0)
+        configuration.maxFPS = max(0, fps ?? 0)
+        configuration.videoBitRate = max(0, bitRate ?? 0) * 1_000_000
+        configuration.cameraFacing = facingValue
+        configuration.cameraFPS = max(0, fps ?? 0)
+        if let size, size > 0 {
+            let height = max(1, (Double(size) * 9.0 / 16.0).rounded())
+            configuration.cameraSize = "\(size)x\(Int(height))"
+        }
+        configuration.cameraAspectRatio = aspectValue
+        if let orientation, orientation != "Auto" {
+            configuration.orientation = orientation
+        }
+        let accepted = MirrorWindowController.shared.present(
+            serial: deviceID, displayName: deviceName, configuration: configuration)
+        if !accepted {
+            error.send(
+                "The camera preview couldn't start. Close any other mirror window, then try again.")
+        }
+    }
+
     // MARK: - Mirror Session (Mirror Controls)
 
     /// Session lifecycle for the floating mirror panel. The panel must describe
     /// what actually launched, not what the switches wish had launched.
     let mirrorSessionEvents = PassthroughSubject<MirrorSessionEvent, Never>()
 
-    private var mirrorSessions: [String: MirrorSessionSnapshot] = [:]
-    private var mirrorSessionTasks: [String: Process] = [:]
-    /// scrcpy processes being stopped on purpose (restart/close), so the shared
-    /// termination handler does not report a failure for a deliberate stop. Keyed
-    /// by process identity so a slow, stale handler can never clear a newer
-    /// session's flag.
-    private var intentionallyStoppedScrcpy: Set<ObjectIdentifier> = []
+    private struct MirrorStartRequest {
+        let deviceID: String
+        let deviceName: String?
+        let quality: MirrorQuality
+        let options: MirrorOptions
+        let recordPath: String?
+    }
+
+    /// The session currently presented by the shared mirror window.
+    private var activeMirrorSession: MirrorSessionSnapshot?
+    /// A restart requested while the previous session was still stopping.
+    private var pendingMirrorRestart: MirrorStartRequest?
+    /// The current stop is deliberate (restart/close), so its finish is not a
+    /// failure.
+    private var mirrorStopRequested = false
 
     /// What was actually launched for this device, if a mirror session is live.
     func mirrorSession(for deviceID: String) -> MirrorSessionSnapshot? {
-        guard runningScrcpyProcesses[deviceID]?.isRunning == true else { return nil }
-        return mirrorSessions[deviceID]
+        guard activeMirrorSession?.deviceID == deviceID else { return nil }
+        return activeMirrorSession
     }
 
     func isMirrorSessionActive(deviceID: String) -> Bool {
-        runningScrcpyProcesses[deviceID]?.isRunning == true && mirrorSessions[deviceID] != nil
+        activeMirrorSession?.deviceID == deviceID
     }
 
     /// Restart (or start) the mirror for one device with `options`, preserving the
-    /// caller's quality preset. Only the previous mirror process for that device
-    /// is retired — app windows and camera sessions are not killed.
+    /// caller's quality preset.
     @discardableResult
     func restartMirror(
         deviceID: String,
@@ -962,9 +817,9 @@ final class ADBService: ADBServiceProtocol {
             recordPath: recordPath)
     }
 
-    /// The single place that builds and launches a scrcpy mirror process. Both
-    /// `mirrorDevice` and `restartMirror` go through here so the argument list
-    /// cannot drift between call sites.
+    /// Starts the shared mirror window, or restarts it when this device already
+    /// owns it. The engine runs one native session at a time, so a restart waits
+    /// for the previous session's finish callback before presenting again.
     @discardableResult
     func startMirrorSession(
         deviceID: String,
@@ -973,294 +828,140 @@ final class ADBService: ADBServiceProtocol {
         options: MirrorOptions,
         recordPath: String?
     ) -> Bool {
-        guard let adbPath = currentADBPath else {
-            let errorMessage = "ADB executable path not set. Cannot mirror device with scrcpy."
-            self.error.send(errorMessage)
-            findADB()
-            return false
-        }
-
-        guard let scrcpyPath = findScrcpyPath() else {
-            let errorMessage = """
-                SCRCPY executable not found.
-                Please install scrcpy (e.g., `brew install scrcpy` on macOS).
-                """
-            self.error.send(errorMessage)
-            showScrcpyErrorAlert(errorMessage: errorMessage)
-            mirrorSessionEvents.send(
-                .failed(deviceID: deviceID, message: errorMessage))
-            return false
-        }
-
-        // Fast restarts: retire the previous mirror (intentional stop, not a
-        // failure) before this session takes ownership of the per-device keys.
-        retireMirrorSessionIfNeeded(deviceID: deviceID)
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: scrcpyPath)
-        task.arguments = MirrorScrcpyArguments.build(
+        assert(Thread.isMainThread, "mirror sessions are presented on the main thread")
+        let request = MirrorStartRequest(
             deviceID: deviceID,
             deviceName: deviceName,
             quality: quality,
             options: options,
             recordPath: recordPath)
-        task.environment = scrcpyLaunchEnvironment(adbPath: adbPath)
 
-        let errorPipe = Pipe()
-        task.standardError = errorPipe
-        let errorFileHandle = errorPipe.fileHandleForReading
-        scrcpyErrorOutputs[deviceID] = ""
-
-        // Remove any existing observer for this device before adding a new one.
-        if let obs = scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-            as? NSObjectProtocol
-        {
-            NotificationCenter.default.removeObserver(obs)
-        }
-
-        let observer = NotificationCenter.default.addObserver(
-            forName: FileHandle.readCompletionNotification, object: errorFileHandle, queue: nil
-        ) { [weak self] notification in
-            guard let self else { return }
-            if let data = notification.userInfo?[FileHandle.readCompletionNotification] as? Data,
-                !data.isEmpty
-            {
-                if let output = String(data: data, encoding: .utf8) {
-                    self.scrcpyErrorOutputs[deviceID, default: ""] += output
-                }
-                errorFileHandle.readInBackgroundAndNotify()
-            } else if let obs = self.scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                as? NSObjectProtocol
-            {
-                NotificationCenter.default.removeObserver(obs)
+        if let active = activeMirrorSession {
+            guard active.deviceID == deviceID else {
+                return failMirrorStart(
+                    deviceID: deviceID,
+                    message:
+                        "\(active.deviceName ?? active.deviceID) is already mirroring. The in-process engine runs one session at a time.")
             }
-        }
-        scrcpyErrorPipeHandlers[deviceID] = observer
-        errorFileHandle.readInBackgroundAndNotify()
-
-        task.terminationHandler = { [weak self] terminatedTask in
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-
-                // A restarted session owns the per-device keys now; the stale
-                // handler must not clear the new process, observer or error text.
-                guard self.runningScrcpyProcesses[deviceID] === terminatedTask else {
-                    return
-                }
-
-                let exitCode = terminatedTask.terminationStatus
-                let intentional =
-                    self.intentionallyStoppedScrcpy.remove(ObjectIdentifier(terminatedTask))
-                    != nil
-                let collectedErrorOutput =
-                    self.scrcpyErrorOutputs[deviceID] ?? "No error output captured."
-
-                self.runningScrcpyProcesses[deviceID] = nil
-                self.scrcpyErrorOutputs[deviceID] = nil
-
-                if self.mirrorSessionTasks[deviceID] === terminatedTask {
-                    self.mirrorSessionTasks[deviceID] = nil
-                    self.mirrorSessions[deviceID] = nil
-                    self.mirrorSessionEvents.send(.stopped(deviceID: deviceID))
-                }
-
-                if let obs = self.scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                    as? NSObjectProtocol
-                {
-                    NotificationCenter.default.removeObserver(obs)
-                }
-
-                guard exitCode != 0, !intentional else { return }
-
-                let errorMessage =
-                    "SCRCPY mirroring failed for device \(deviceID) (Exit code: \(exitCode)).\nError Output:\n\(collectedErrorOutput.trimmingCharacters(in: .whitespacesAndNewlines))"
-                self.error.send(errorMessage)
-                self.mirrorSessionEvents.send(
-                    .failed(deviceID: deviceID, message: errorMessage))
-                self.showScrcpyErrorAlert(errorMessage: errorMessage)
-            }
-        }
-
-        do {
-            try task.run()
-            runningScrcpyProcesses[deviceID] = task
-            mirrorSessionTasks[deviceID] = task
-            let snapshot = MirrorSessionSnapshot(
-                deviceID: deviceID,
-                deviceName: deviceName,
-                options: options,
-                quality: quality,
-                recordPath: recordPath,
-                startedAt: Date())
-            mirrorSessions[deviceID] = snapshot
-            mirrorSessionEvents.send(.started(snapshot))
+            pendingMirrorRestart = request
+            mirrorStopRequested = true
+            MirrorWindowController.shared.stop()
             return true
-        } catch {
-            let errorMessage =
-                "Failed to launch SCRCPY mirroring process for \(deviceID): \(error.localizedDescription)"
-            self.error.send(errorMessage)
-            if let obs = scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                as? NSObjectProtocol
-            {
-                NotificationCenter.default.removeObserver(obs)
-            }
-            scrcpyErrorOutputs[deviceID] = nil
-            mirrorSessionTasks[deviceID] = nil
-            mirrorSessions[deviceID] = nil
-            mirrorSessionEvents.send(
-                .failed(deviceID: deviceID, message: errorMessage))
-            showScrcpyErrorAlert(errorMessage: errorMessage)
-            return false
         }
+
+        if MirrorWindowController.shared.isPresenting {
+            return failMirrorStart(
+                deviceID: deviceID,
+                message:
+                    "A mirror window is already open. Close it before changing mirror options.")
+        }
+        if CameraController.shared.isPreviewing {
+            return failMirrorStart(
+                deviceID: deviceID,
+                message: "The camera preview is using the mirror engine. Stop it first.")
+        }
+        if !AppWindowController.shared.openWindows.isEmpty {
+            return failMirrorStart(
+                deviceID: deviceID,
+                message: "An app window is using the mirror engine. Close it first.")
+        }
+        return presentMirror(request)
     }
 
-    /// Stops the mirror session for one device on purpose. App windows and the
-    /// camera session are not affected because they are not mirror sessions.
-    func stopMirrorSession(deviceID: String) {
-        guard let task = mirrorSessionTasks[deviceID]
-            ?? (isMirrorSessionActive(deviceID: deviceID)
-                ? runningScrcpyProcesses[deviceID] : nil)
-        else {
+    private func presentMirror(_ request: MirrorStartRequest) -> Bool {
+        var configuration = MirrorSessionConfiguration()
+        configuration.windowTitle = "AndroLaunch - \(request.deviceID)"
+        configuration.maxSize = max(0, request.quality.maxSize ?? 0)
+        configuration.maxFPS = max(0, request.quality.maxFPS ?? 0)
+        configuration.videoBitRate = max(0, request.quality.bitRate ?? 0) * 1_000_000
+        configuration.audio = request.options.audioForwarding
+        configuration.clipboardAutosync = request.options.clipboard
+        configuration.flexDisplay = request.quality.flexDisplay
+        configuration.orientation = request.quality.orientation
+        configuration.alwaysOnTop = request.options.alwaysOnTop
+        configuration.screenOff = request.options.screenOff
+        configuration.borderless = request.options.borderless
+        configuration.macKeyboard = request.options.macKeyboard
+        configuration.recordPath = request.recordPath
+
+        let snapshot = MirrorSessionSnapshot(
+            deviceID: request.deviceID,
+            deviceName: request.deviceName,
+            options: request.options,
+            quality: request.quality,
+            recordPath: request.recordPath,
+            startedAt: Date())
+
+        let accepted = MirrorWindowController.shared.present(
+            serial: request.deviceID,
+            displayName: request.deviceName,
+            configuration: configuration,
+            onFinished: { [weak self] result, error in
+                self?.mirrorFinished(
+                    deviceID: request.deviceID, result: result, error: error)
+            })
+
+        guard accepted else {
+            return failMirrorStart(
+                deviceID: request.deviceID,
+                message:
+                    "The in-process mirror window couldn't start. Close any other mirror window and try again.")
+        }
+
+        activeMirrorSession = snapshot
+        mirrorStopRequested = false
+        mirrorSessionEvents.send(.started(snapshot))
+        return true
+    }
+
+    private func failMirrorStart(deviceID: String, message: String) -> Bool {
+        error.send(message)
+        mirrorSessionEvents.send(.failed(deviceID: deviceID, message: message))
+        return false
+    }
+
+    private func mirrorFinished(deviceID: String, result: Int, error: String?) {
+        guard activeMirrorSession?.deviceID == deviceID else { return }
+        activeMirrorSession = nil
+
+        if let pending = pendingMirrorRestart {
+            pendingMirrorRestart = nil
+            mirrorStopRequested = false
+            // A restart is a continuation of the same user action: present the
+            // new configuration now that the native session is fully destroyed.
+            _ = presentMirror(pending)
             return
         }
-        intentionallyStoppedScrcpy.insert(ObjectIdentifier(task))
-        if task.isRunning { task.terminate() }
-        mirrorSessionTasks[deviceID] = nil
-        mirrorSessions[deviceID] = nil
+
+        let intentional = mirrorStopRequested
+        mirrorStopRequested = false
         mirrorSessionEvents.send(.stopped(deviceID: deviceID))
+
+        guard result != 0, !intentional else { return }
+        let message =
+            error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? error!
+            : "The mirror session ended with an error (result \(result))."
+        self.error.send(message)
+        mirrorSessionEvents.send(.failed(deviceID: deviceID, message: message))
     }
 
-    private func retireMirrorSessionIfNeeded(deviceID: String) {
-        guard let task = mirrorSessionTasks[deviceID] else { return }
-        intentionallyStoppedScrcpy.insert(ObjectIdentifier(task))
-        if task.isRunning { task.terminate() }
-        mirrorSessionTasks[deviceID] = nil
-        mirrorSessions[deviceID] = nil
-        if runningScrcpyProcesses[deviceID] === task {
-            runningScrcpyProcesses[deviceID] = nil
-            if let obs = scrcpyErrorPipeHandlers.removeValue(forKey: deviceID)
-                as? NSObjectProtocol
-            {
-                NotificationCenter.default.removeObserver(obs)
-            }
-            scrcpyErrorOutputs[deviceID] = nil
-        }
+    /// Stops the mirror session for one device on purpose. The native session
+    /// finishes asynchronously; `.stopped` arrives after it is destroyed.
+    func stopMirrorSession(deviceID: String) {
+        guard activeMirrorSession?.deviceID == deviceID else { return }
+        pendingMirrorRestart = nil
+        mirrorStopRequested = true
+        MirrorWindowController.shared.stop()
     }
 
-    /// The environment `mirrorDevice` has always given scrcpy: an explicit `ADB`
-    /// path plus the user's Java/Homebrew search path.
-    private func scrcpyLaunchEnvironment(adbPath: String) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        env["ADB"] = adbPath
-        if let javaHome = EnvironmentManager.shared.javaHome {
-            env["JAVA_HOME"] = javaHome
-            env["PATH"] =
-                "\(javaHome)/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
+    func stopMirroring(deviceID: String) {
+        if activeMirrorSession?.deviceID == deviceID {
+            stopMirrorSession(deviceID: deviceID)
         } else {
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        }
-        return env
-    }
-
-    // MARK: - Camera Mirroring
-    func mirrorCamera(
-        deviceID: String, deviceName: String?, audioEnabled: Bool, facing: String?, fps: Int?,
-        size: Int?, bitRate: Int?, orientation: String?, aspectRatio: String?
-    ) {
-        guard let adbPath = currentADBPath else {
-            let errorMessage = "ADB executable path not set. Cannot mirror camera."
-            self.error.send(errorMessage)
-            self.findADB()
-            return
-        }
-
-        guard let scrcpyPath = findScrcpyPath() else {
-            let errorMessage = "SCRCPY executable not found."
-            self.error.send(errorMessage)
-            return
-        }
-
-        // Sanitize deviceID
-        var cleanDeviceID = deviceID
-        if cleanDeviceID.contains(".:") {
-            cleanDeviceID = cleanDeviceID.replacingOccurrences(of: ".:", with: ":")
-        }
-
-        var args = [
-            "--serial", cleanDeviceID, "--window-title", "\(deviceName ?? deviceID) (Camera)",
-        ]
-        args.append("--video-source=camera")
-
-        if let facing = facing, !facing.isEmpty, facing != "Auto" {
-            args.append("--camera-facing")
-            args.append(facing.lowercased())
-        }
-
-        if let fps = fps, fps > 0 {
-            args.append("--camera-fps")
-            args.append("\(fps)")
-        }
-
-        // Note: If size is specified, --camera-ar is forbidden according to docs?
-        // User request: "If --camera-size is specified, then -m/--max-size and --camera-ar are forbidden"
-        // But our "size" parameter maps to "-m" (max size) in the previous implementation?
-        // Let's check previous implementation:
-        // if let size = size, size > 0 { args.append("-m"); args.append("\(size)") }
-        // Wait, for camera, -m is supported.
-        // But --camera-size is explicit size.
-        // The user request says: "Two constraints are supported: -m/--max-size ... ; --camera-ar ..."
-        // "If --camera-size is specified, then -m/--max-size and --camera-ar are forbidden"
-        // In our UI, "Camera Size" currently maps to `-m` (max size) based on my previous edit?
-        // Let's re-read my previous edit to ADBService.swift.
-        // Previous edit:
-        // if let size = size, size > 0 { args.append("-m"); args.append("\(size)") }
-        // So we are using max-size, not explicit camera-size.
-        // So we CAN use --camera-ar with -m.
-
-        if let size = size, size > 0 {
-            args.append("-m")
-            args.append("\(size)")
-        }
-
-        if let aspectRatio = aspectRatio, !aspectRatio.isEmpty, aspectRatio != "Auto" {
-            args.append("--camera-ar")
-            args.append(aspectRatio)
-        }
-
-        if let bitRate = bitRate, bitRate > 0 {
-            args.append("--video-bit-rate")
-            args.append("\(bitRate)M")
-        }
-
-        if let orientation = orientation, !orientation.isEmpty, orientation != "Auto" {
-            args.append("--orientation")
-            args.append(orientation)
-        }
-
-        if !audioEnabled {
-            args.append("--no-audio")
-        }
-
-        // Run scrcpy
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: scrcpyPath)
-        task.arguments = args
-
-        var env = ProcessInfo.processInfo.environment
-        env["ADB"] = adbPath
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        task.environment = env
-
-        do {
-            try task.run()
-            runningScrcpyProcesses[deviceID] = task
-        } catch {
-            let errorMessage =
-                "Failed to launch SCRCPY camera mirroring for \(deviceID): \(error.localizedDescription)"
-            self.error.send(errorMessage)
+            error.send("No mirror session is running for device \(deviceID).")
         }
     }
-
     // MARK: - Clipboard Sync Service
     // MARK: - Clipboard Sync Service
 
@@ -1274,8 +975,7 @@ final class ADBService: ADBServiceProtocol {
         clipboardSyncDevices.insert(deviceID)
         startMacClipboardObserver()
 
-        // Android -> Mac: reuse the mirror session scrcpy already runs for this device
-        // when it forwards the clipboard; only otherwise spawn the hidden session.
+        // Android -> Mac: the companion app owns this direction.
         startAndroidToMacClipboardSync(deviceID: deviceID)
 
         // Learn whether the companion exists so the UI never promises delivery it cannot do.
@@ -1285,47 +985,14 @@ final class ADBService: ADBServiceProtocol {
     // MARK: - Android -> Mac
 
     private func startAndroidToMacClipboardSync(deviceID: String) {
-        if clipboardSyncSessionCanReuseMirror(deviceID: deviceID) {
-            adoptRunningMirrorForClipboard(deviceID: deviceID)
-            return
-        }
-
-        clipboardReusingMirrorDevices.remove(deviceID)
-        guard clipboardSyncProcesses[deviceID] == nil else { return }
-        startScrcpyClipboardSync(deviceID: deviceID)
-    }
-
-    /// A running scrcpy session forwards clipboard changes unless it was started with
-    /// `--no-clipboard-autosync`; only that case still needs its own hidden session.
-    private func clipboardSyncSessionCanReuseMirror(deviceID: String) -> Bool {
-        guard let mirror = runningScrcpyProcesses[deviceID], mirror.isRunning else { return false }
-        return mirror.arguments?.contains("--no-clipboard-autosync") != true
-    }
-
-    /// Marks the device as handled by an existing mirror and retires a dedicated hidden
-    /// session if one is still running, so two scrcpy sessions never compete for it.
-    private func adoptRunningMirrorForClipboard(deviceID: String) {
-        clipboardReusingMirrorDevices.insert(deviceID)
-        if let dedicated = clipboardSyncProcesses.removeValue(forKey: deviceID) {
-            dedicated.terminate()
-        }
-    }
-
-    /// Keeps Android -> Mac sync correct while sharing is enabled: follow a mirror that
-    /// scrcpy starts or stops, without ever running two sessions when one will do.
-    private func reconcileAndroidToMacClipboardSessions() {
-        for deviceID in clipboardSyncDevices {
-            if clipboardSyncSessionCanReuseMirror(deviceID: deviceID) {
-                adoptRunningMirrorForClipboard(deviceID: deviceID)
-                continue
-            }
-            guard clipboardReusingMirrorDevices.contains(deviceID) else { continue }
-            // The mirror ended (or stopped forwarding); fall back to the hidden session.
-            clipboardReusingMirrorDevices.remove(deviceID)
-            if clipboardSyncProcesses[deviceID] == nil {
-                startScrcpyClipboardSync(deviceID: deviceID)
-            }
-        }
+        // Android -> Mac clipboard is handled by the AndroLaunch companion. There
+        // is no hidden mirror process to reuse, and none is spawned.
+        clipboardEvents.send(
+            .failed(
+                deviceID: deviceID,
+                message:
+                    "Phone-to-Mac clipboard needs AndroLaunch Comp. Install it from the Clipboard menu."
+            ))
     }
 
     func stopAllClipboardSync() {
@@ -1335,89 +1002,8 @@ final class ADBService: ADBServiceProtocol {
 
     func stopClipboardSync(deviceID: String) {
         clipboardSyncDevices.remove(deviceID)
-        clipboardReusingMirrorDevices.remove(deviceID)
-
-        // Only the dedicated hidden session is ours to terminate; a reused mirror stays.
-        if let task = clipboardSyncProcesses.removeValue(forKey: deviceID) {
-            task.terminate()
-            print("Stopped scrcpy clipboard sync for \(deviceID)")
-        }
-
         if clipboardSyncDevices.isEmpty {
             stopMacClipboardObserver()
-        }
-    }
-
-    private func startScrcpyClipboardSync(deviceID: String) {
-        // Never run two hidden sessions for the same device.
-        if let existing = clipboardSyncProcesses[deviceID], existing.isRunning {
-            return
-        }
-
-        guard let adbPath = currentADBPath else {
-            error.send("ADB executable path not set. Cannot start clipboard sync.")
-            findADB()
-            return
-        }
-
-        guard let scrcpyPath = findScrcpyPath() else {
-            error.send("SCRCPY executable not found. Please install scrcpy.")
-            return
-        }
-
-        // Sanitize deviceID
-        var cleanDeviceID = deviceID
-        if cleanDeviceID.contains(".:") {
-            cleanDeviceID = cleanDeviceID.replacingOccurrences(of: ".:", with: ":")
-        }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: scrcpyPath)
-
-        // Arguments: --serial deviceID --no-video --no-audio --no-window
-        // This starts scrcpy in background just for clipboard
-        let args = [
-            "--serial", cleanDeviceID,
-            "--no-video",
-            "--no-audio",
-            "--no-window",
-        ]
-
-        task.arguments = args
-
-        var env = ProcessInfo.processInfo.environment
-        env["ADB"] = adbPath
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:\(env["PATH"] ?? "")"
-        task.environment = env
-
-        // We don't necessarily need to capture output unless for debugging errors
-        // But let's capture error output just in case
-        let errorPipe = Pipe()
-        task.standardError = errorPipe
-
-        task.terminationHandler = { [weak self] terminatedTask in
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                // Remove from processes list if it terminated
-                if self.clipboardSyncProcesses[deviceID] == terminatedTask {
-                    self.clipboardSyncProcesses[deviceID] = nil
-                    if terminatedTask.terminationStatus != 0 {
-                        self.clipboardEvents.send(
-                            .failed(
-                                deviceID: deviceID,
-                                message: "The hidden scrcpy clipboard session exited unexpectedly."))
-                    }
-                }
-            }
-        }
-
-        do {
-            try task.run()
-            clipboardSyncProcesses[deviceID] = task
-            print("Started scrcpy clipboard sync for \(deviceID)")
-        } catch {
-            self.error.send(
-                "Failed to start clipboard sync for \(deviceID): \(error.localizedDescription)")
         }
     }
 
@@ -1448,9 +1034,6 @@ final class ADBService: ADBServiceProtocol {
     }
 
     private func checkMacClipboard() {
-        // Follow a mirror that starts or stops while sharing is enabled.
-        reconcileAndroidToMacClipboardSessions()
-
         #if canImport(AppKit)
             let pasteboard = NSPasteboard.general
             guard pasteboard.changeCount != lastClipboardChangeCount else { return }
@@ -1461,8 +1044,8 @@ final class ADBService: ADBServiceProtocol {
                 return
             }
 
-            // scrcpy mirrors the text we just pushed back onto the pasteboard; do not
-            // bounce that echo to the devices again.
+            // Device clipboard sync can echo the text we just pushed back onto the
+            // pasteboard; do not bounce that echo to the devices again.
             guard content != lastClipboardText else { return }
             lastClipboardText = content
 
@@ -1581,58 +1164,8 @@ final class ADBService: ADBServiceProtocol {
         }
     }
 
-    private func showScrcpyErrorAlert(errorMessage: String) {
-        #if canImport(AppKit)
-            DispatchQueue.main.async {
-                let alert = NSAlert()
-                alert.messageText = "Action Failed"
-                alert.informativeText = """
-                    \(errorMessage)
-
-                    Ensure scrcpy is installed and accessible in your system's PATH.
-                    Common installation method on macOS:
-                    Open Terminal and run: `brew install scrcpy`
-                    """
-                alert.addButton(withTitle: "OK")
-                alert.addButton(withTitle: "Install with Homebrew")
-                alert.alertStyle = .warning
-                let response = alert.runModal()
-                if response == .alertSecondButtonReturn {
-                    let command =
-                        "clear; echo 'Installing scrcpy via Homebrew...'; brew install scrcpy; echo 'Done! Close this window and try again.'"
-                    let scriptSource =
-                        "tell application \"Terminal\" to activate\ntell application \"Terminal\" to do script \"\(command)\""
-                    if let script = NSAppleScript(source: scriptSource) {
-                        var error: NSDictionary?
-                        script.executeAndReturnError(&error)
-                    }
-                }
-            }
-        #endif
-    }
-    // MARK: - Optional Stop Mirroring Function
-    func stopMirroring(deviceID: String) {
-        if let task = runningScrcpyProcesses[deviceID] {
-            // A deliberate stop is not a mirror failure.
-            intentionallyStoppedScrcpy.insert(ObjectIdentifier(task))
-            task.terminate()  // The terminationHandler handles cleanup
-            if mirrorSessionTasks[deviceID] === task {
-                mirrorSessionTasks[deviceID] = nil
-                mirrorSessions[deviceID] = nil
-                mirrorSessionEvents.send(.stopped(deviceID: deviceID))
-            }
-        } else {
-            self.error.send("No running SCRCPY process found for device \(deviceID).")
-        }
-    }
-
     // MARK: - Install APK
     func installAPK(deviceID: String, apkPath: String) {
-        guard currentADBPath != nil else {
-            self.error.send("ADB path not set, cannot install APK.")
-            return
-        }
-
         executeADBCommand(arguments: ["-s", deviceID, "install", "-r", apkPath]) {
             [weak self] success, output, errorOutput in
             guard let self else { return }
@@ -1648,11 +1181,6 @@ final class ADBService: ADBServiceProtocol {
 
     // MARK: - Disconnect Device
     func disconnectDevice(deviceID: String) {
-        guard currentADBPath != nil else {
-            self.error.send("ADB path not set, cannot disconnect device.")
-            return
-        }
-
         // Tell the connection layer this was a deliberate disconnect, so it does not
         // immediately race the device's remembered endpoints and undo the action.
         NotificationCenter.default.post(

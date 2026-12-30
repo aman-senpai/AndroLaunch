@@ -88,7 +88,11 @@ final class MenuViewModel: ObservableObject {
     func launchApp(packageID: String, deviceID: String, appName: String) {
         repository.launchApp(packageID: packageID, deviceID: deviceID, appName: appName)
     }
-    func mirrorDevice(deviceID: String) { repository.mirrorDevice(deviceID: deviceID) }
+    func mirrorDevice(deviceID: String) {
+        // Native adapter path: repository preserves the per-device quality
+        // preset and ADBService presents through the in-process engine.
+        repository.mirrorDevice(deviceID: deviceID)
+    }
     func launchCamera(deviceID: String, facing: CameraFacing) {
         repository.launchCamera(deviceID: deviceID, facing: facing)
     }
@@ -251,7 +255,6 @@ final class MenuViewModel: ObservableObject {
         repository.mirrorCamera(deviceID: deviceID)
     }
 
-    var adbPath: String? { repository.adbPath }
 
     // MARK: - Quick Actions
     @Published var quickActionsStates: [String: QuickActionsState] = [:]
@@ -393,63 +396,48 @@ final class MenuViewModel: ObservableObject {
     func runBackgroundShellCommand(_ command: String, for deviceID: String) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-
-            // Determine ADB path
-            var adbDir = "$HOME/Library/Android/sdk/platform-tools"
-            if let adbPath = self.adbPath {
-                let url = URL(fileURLWithPath: adbPath)
-                adbDir = url.deletingLastPathComponent().path
-            }
-
-            // Construct command
-            let fullCommand = "\(adbDir)/adb -s \(deviceID) shell \"\(command)\""
-
-            let process = Process()
-            process.launchPath = "/bin/bash"
-            process.arguments = ["-c", fullCommand]
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
             do {
-                try process.run()
-                process.waitUntilExit()
-
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                if let output = String(data: data, encoding: .utf8) {
-                    print("ADB Shell Output (\(deviceID)): \(output)")
-                    DispatchQueue.main.async {
-                        self.sendNotification(title: "Command Executed (\(deviceID))", body: output)
-                    }
-                }
-            } catch {
-                print("Failed to run background shell command: \(error)")
+                let result = try AdbBridge.shared.shellOutputSynchronously(
+                    serial: deviceID, command: command, timeout: 60)
+                let output = result.combinedText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 DispatchQueue.main.async {
                     self.sendNotification(
-                        title: "Command Failed (\(deviceID))", body: error.localizedDescription)
+                        title: "Command Executed (\(deviceID))",
+                        body: output.isEmpty ? "Done." : output)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.sendNotification(
+                        title: "Command Failed (\(deviceID))",
+                        body: error.localizedDescription)
                 }
             }
         }
     }
-    func runHostShellCommand(_ command: String) {
+    /// Runs a saved host command. Commands starting with `adb` run through
+    /// the in-process adb library (`AdbBridge`); any other command is a
+    /// genuine macOS command and runs in `/bin/bash` as before. No `adb`
+    /// executable is ever spawned.
+    func runHostShellCommand(_ command: String, for deviceID: String? = nil) {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            sendNotification(title: "Host Command Failed", body: "The command is empty.")
+            return
+        }
+
+        let tokens = Self.shellWords(trimmed)
+        if let first = tokens.first, first == "adb" || first.hasSuffix("/adb") {
+            runNativeADBCommand(tokens: tokens, deviceID: deviceID)
+            return
+        }
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
-            // Determine ADB path for PATH environment
-            var adbDir = "$HOME/Library/Android/sdk/platform-tools"
-            if let adbPath = self.adbPath {
-                let url = URL(fileURLWithPath: adbPath)
-                adbDir = url.deletingLastPathComponent().path
-            }
-
-            // Construct command with PATH setup
-            // We export PATH first to ensure adb and other tools are available
-            let fullCommand = "export PATH=$PATH:\(adbDir) && \(command)"
-
             let process = Process()
             process.launchPath = "/bin/bash"
-            process.arguments = ["-c", fullCommand]
+            process.arguments = ["-c", trimmed]
 
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -474,6 +462,310 @@ final class MenuViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Executes one `adb …` command line through `AdbBridge`, matching the
+    /// argument shapes `ADBService.executeADBCommand` routes natively. A
+    /// `-s <serial>` in the command wins over `deviceID`; device-scoped
+    /// verbs fall back to `deviceID` when the command names no serial.
+    private func runNativeADBCommand(tokens: [String], deviceID: String?) {
+        var args = Array(tokens.dropFirst())
+        var serial = deviceID
+        if args.first == "-s", args.count >= 2 {
+            serial = args[1]
+            args = Array(args.dropFirst(2))
+        }
+        guard let verb = args.first else {
+            failNativeADB(serial: serial, body: "No adb subcommand was given.")
+            return
+        }
+        let rest = Array(args.dropFirst())
+        let bridge = AdbBridge.shared
+
+        func requireSerial() -> String? { serial }
+
+        switch verb {
+        case "shell":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            let shellCommand = rest.joined(separator: " ")
+            guard !shellCommand.isEmpty else {
+                failNativeADB(serial: serial, body: "`adb shell` needs a command.")
+                return
+            }
+            bridge.shell(serial: device, command: shellCommand) { result in
+                self.doneNativeADB(result, serial: device)
+            }
+
+        case "logcat":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            let logcat = "logcat" + (rest.isEmpty ? "" : " " + rest.joined(separator: " "))
+            bridge.shell(serial: device, command: logcat) { result in
+                self.doneNativeADB(result, serial: device)
+            }
+
+        case "install":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            guard let apk = rest.last, apk.hasSuffix(".apk") else {
+                failNativeADB(serial: serial, body: "Install needs a .apk path.")
+                return
+            }
+            bridge.install(serial: device, apkPath: apk) { result in
+                self.doneNativeADB(result, serial: device, successBody: "Success")
+            }
+
+        case "push":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            guard rest.count >= 2 else {
+                failNativeADB(serial: serial, body: "`adb push` needs <local> <remote>.")
+                return
+            }
+            bridge.push(serial: device, local: rest[0], remote: rest[1]) { result in
+                self.doneNativeADB(result, serial: device)
+            }
+
+        case "pull":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            guard rest.count >= 2 else {
+                failNativeADB(serial: serial, body: "`adb pull` needs <remote> <local>.")
+                return
+            }
+            bridge.pull(serial: device, remote: rest[0], local: rest[1]) { result in
+                self.doneNativeADB(result, serial: device)
+            }
+
+        case "uninstall":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            guard let package = rest.first else {
+                failNativeADB(serial: serial, body: "`adb uninstall` needs a package.")
+                return
+            }
+            bridge.shell(serial: device, command: "pm uninstall \(package)") { result in
+                self.doneNativeADB(result, serial: device)
+            }
+
+        case "reboot":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            let mode = rest.joined(separator: " ")
+            bridge.shell(serial: device, command: mode.isEmpty ? "reboot" : "reboot \(mode)") {
+                result in
+                self.doneNativeADB(result, serial: device)
+            }
+
+        case "devices":
+            bridge.devices { result in self.doneNativeADB(result, serial: serial) }
+
+        case "connect":
+            guard let target = rest.first else {
+                failNativeADB(serial: serial, body: "`adb connect` needs an address.")
+                return
+            }
+            bridge.hostCommand("connect:\(target)") { result in
+                self.doneNativeADB(result, serial: serial)
+            }
+
+        case "disconnect":
+            bridge.hostCommand("disconnect:\(rest.first ?? "")") { result in
+                self.doneNativeADB(result, serial: serial)
+            }
+
+        case "pair":
+            guard rest.count >= 2 else {
+                failNativeADB(serial: serial, body: "`adb pair` needs <address> <code>.")
+                return
+            }
+            bridge.hostCommand("pair:\(rest[1]):\(rest[0])") { result in
+                self.doneNativeADB(result, serial: serial)
+            }
+
+        case "start-server":
+            bridge.start { result in
+                switch result {
+                case .success:
+                    self.doneNativeADB(.success(""), serial: serial)
+                case .failure(let error):
+                    self.failNativeADB(serial: serial, body: error.localizedDescription)
+                }
+            }
+
+        case "kill-server":
+            // The in-process server is owned by the app; report success
+            // without tearing it down (mirrors ADBService).
+            DispatchQueue.main.async {
+                self.sendNotification(
+                    title: "Command Executed (\(serial ?? "adb"))",
+                    body: "The embedded adb server keeps running in native mode.")
+            }
+
+        case "forward":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            if rest.first == "--remove" {
+                guard rest.count >= 2 else {
+                    failNativeADB(serial: serial, body: "`adb forward --remove` needs <local>.")
+                    return
+                }
+                bridge.forwardRemove(serial: device, local: rest[1]) { result in
+                    self.doneNativeADB(result, serial: device)
+                }
+            } else {
+                guard rest.count >= 2 else {
+                    failNativeADB(serial: serial, body: "`adb forward` needs <local> <remote>.")
+                    return
+                }
+                bridge.forward(serial: device, local: rest[0], remote: rest[1]) { result in
+                    self.doneNativeADB(result, serial: device)
+                }
+            }
+
+        case "reverse":
+            guard let device = requireSerial() else {
+                failNativeADB(serial: serial, body: "This command needs a connected device.")
+                return
+            }
+            if rest.first == "--remove" {
+                guard rest.count >= 2 else {
+                    failNativeADB(serial: serial, body: "`adb reverse --remove` needs <remote>.")
+                    return
+                }
+                bridge.reverseRemove(serial: device, remote: rest[1]) { result in
+                    self.doneNativeADB(result, serial: device)
+                }
+            } else {
+                guard rest.count >= 2 else {
+                    failNativeADB(serial: serial, body: "`adb reverse` needs <remote> <local>.")
+                    return
+                }
+                bridge.reverse(serial: device, remote: rest[0], local: rest[1]) { result in
+                    self.doneNativeADB(result, serial: device)
+                }
+            }
+
+        case "mdns":
+            bridge.hostCommand("mdns:" + rest.joined(separator: ":")) { result in
+                self.doneNativeADB(result, serial: serial)
+            }
+
+        default:
+            failNativeADB(
+                serial: serial,
+                body:
+                    "Unsupported in native mode: `adb \(verb)`. "
+                    + "No adb executable fallback is available.")
+        }
+    }
+
+    private func doneNativeADB(
+        _ result: Result<String, AdbBridge.BridgeError>, serial: String?,
+        successBody: String? = nil
+    ) {
+        switch result {
+        case .success(let output):
+            let body = (successBody ?? output).trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.sendNotification(
+                    title: "Command Executed (\(serial ?? "adb"))",
+                    body: body.isEmpty ? "Done." : body)
+            }
+        case .failure(let error):
+            failNativeADB(serial: serial, body: error.localizedDescription)
+        }
+    }
+
+    private func doneNativeADB(
+        _ result: Result<Void, AdbBridge.BridgeError>, serial: String?,
+        successBody: String? = nil
+    ) {
+        switch result {
+        case .success:
+            let body = (successBody ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                self.sendNotification(
+                    title: "Command Executed (\(serial ?? "adb"))",
+                    body: body.isEmpty ? "Done." : body)
+            }
+        case .failure(let error):
+            failNativeADB(serial: serial, body: error.localizedDescription)
+        }
+    }
+
+    private func failNativeADB(serial: String?, body: String) {
+        DispatchQueue.main.async {
+            self.sendNotification(title: "Command Failed (\(serial ?? "adb"))", body: body)
+        }
+    }
+
+    /// Splits one command line into words, honouring single/double quotes and
+    /// backslash escapes, so `adb shell dumpsys …` and quoted paths survive.
+    private static func shellWords(_ string: String) -> [String] {
+        var words: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var hasWord = false
+        for character in string {
+            if escaped {
+                current.append(character)
+                hasWord = true
+                escaped = false
+                continue
+            }
+            if character == "\\", !inSingle {
+                escaped = true
+                hasWord = true
+                continue
+            }
+            if character == "'", !inDouble {
+                inSingle.toggle()
+                hasWord = true
+                continue
+            }
+            if character == "\"", !inSingle {
+                inDouble.toggle()
+                hasWord = true
+                continue
+            }
+            if character.isWhitespace, !inSingle, !inDouble {
+                if hasWord {
+                    words.append(current)
+                    current = ""
+                    hasWord = false
+                }
+                continue
+            }
+            current.append(character)
+            hasWord = true
+        }
+        if escaped {
+            current.append("\\")
+        }
+        if hasWord {
+            words.append(current)
+        }
+        return words
     }
 
     func sendNotification(title: String, body: String) {

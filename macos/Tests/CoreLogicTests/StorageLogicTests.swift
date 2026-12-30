@@ -326,17 +326,22 @@ private func runFinderMirrorPathTests() {
         let location = FinderMirrorLogic.location(
             deviceName: "Pixel 9 Pro", deviceID: "R58M", scope: .camera,
             homeDirectory: home)
-        expect(location.deviceFolderName == "Pixel 9 Pro", "device folder name is safe")
+        expect(location.deviceFolderName.hasPrefix("Pixel 9 Pro - "), "device name is recognizable")
         expect(
             location.scopeDirectory
-                == "/Users/tester/Library/Application Support/AndroLaunch/Finder/Pixel 9 Pro/Camera",
+                == "\(root)/\(location.deviceFolderName)/Camera",
             "scope folder is namespaced under the device")
         expect(
             FinderMirrorLogic.location(
                 deviceName: nil, deviceID: "192.168.1.5:5555", scope: .sdCard,
                 homeDirectory: home
-            ).deviceFolderName == "192.168.1.55555",
+            ).deviceFolderName.hasPrefix("192.168.1.55555 - "),
             "a transport id is sanitized when there is no name")
+        let otherPhone = FinderMirrorLogic.location(
+            deviceName: "Pixel 9 Pro", deviceID: "R58N", scope: .camera,
+            homeDirectory: home)
+        expect(otherPhone.deviceDirectory != location.deviceDirectory,
+            "identically named devices have separate Finder copies")
 
         let names = Set(
             FinderMirrorScope.allCases.map {

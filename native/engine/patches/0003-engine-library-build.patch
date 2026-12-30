@@ -1,0 +1,104 @@
+Build libandro_mirror.dylib from the fork.
+
+- meson_options.txt: engine_lib option.
+- app/meson.build: main.c and the subprocess layer (src/util/process.c,
+  src/sys/*/process.c) are linked into the CLI executable only; the engine
+  library target compiles the rest of the client sources plus
+  app/engine/src/{andro_mirror.c,sc_process_stub.c} (staged by
+  native/engine/scripts/build.sh) into libandro_mirror.dylib. The stub process
+  layer is what guarantees the dylib cannot spawn a process.
+
+
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -1,4 +1,5 @@
+ option('compile_app', type: 'boolean', value: true, description: 'Build the client')
++option('engine_lib', type: 'boolean', value: false, description: 'Build the AndroLaunch in-process mirror engine library (native/engine)')
+ option('compile_server', type: 'boolean', value: true, description: 'Build the server')
+ option('prebuilt_server', type: 'string', description: 'Path of the prebuilt server')
+ option('portable', type: 'boolean', value: false, description: 'Use scrcpy-server from the same directory as the scrcpy executable')
+--- a/app/meson.build
++++ b/app/meson.build
+@@ -1,8 +1,16 @@
++# The CLI entry point (and only it) needs main.c; the engine library is entered
++# through include/andro_mirror.h instead.
++main_src = [ 'src/main.c' ]
++
++# The subprocess layer is linked into the CLI only: the engine library links
++# app/engine/src/sc_process_stub.c so the mirror engine can never fork/exec.
++process_src = [ 'src/util/process.c' ]
++
+ src = [
+-    'src/main.c',
+     'src/adb/adb.c',
+     'src/adb/adb_device.c',
+     'src/adb/adb_parser.c',
++    'src/adb/adb_process.c',
+     'src/adb/adb_tunnel.c',
+     'src/audio_player.c',
+     'src/audio_regulator.c',
+@@ -60,7 +68,6 @@
+     'src/util/memory.c',
+     'src/util/net.c',
+     'src/util/net_intr.c',
+-    'src/util/process.c',
+     'src/util/process_intr.c',
+     'src/util/rand.c',
+     'src/util/sdl.c',
+@@ -85,9 +92,9 @@
+     src += [
+         'src/util/command.c',
+         'src/sys/win/file.c',
+-        'src/sys/win/process.c',
+         windows.compile_resources('scrcpy-windows.rc'),
+     ]
++    process_src += [ 'src/sys/win/process.c' ]
+     feature_test_macros += [
+         '-D_WIN32_WINNT=0x0600',
+         '-DWINVER=0x0600',
+@@ -95,8 +102,8 @@
+ else
+     src += [
+         'src/sys/unix/file.c',
+-        'src/sys/unix/process.c',
+     ]
++    process_src += [ 'src/sys/unix/process.c' ]
+     if host_machine.system() == 'darwin'
+         feature_test_macros += '-D_DARWIN_C_SOURCE'
+     endif
+@@ -235,12 +242,33 @@
+ 
+ src_dir = include_directories('src')
+ 
+-executable('scrcpy', src,
++# Host-provided adb backend + embedded-surface support (see native/engine).
++# build.sh stages native/engine/{include,src} into app/engine/ before meson.
++engine_dir = 'engine'
++engine_include = include_directories(engine_dir / 'include')
++
++executable('scrcpy', main_src + src + process_src,
+            dependencies: dependencies,
+-           include_directories: src_dir,
++           include_directories: [ src_dir, engine_include ],
+            install: true,
+            c_args: [])
+ 
++if get_option('engine_lib')
++    engine_src = files(
++        engine_dir / 'src/andro_mirror.c',
++        engine_dir / 'src/sc_process_stub.c',
++    )
++
++    # The in-process mirror engine: scrcpy's client code as a library, entered
++    # through include/andro_mirror.h, with no subprocess layer.
++    andro_mirror_lib = shared_library('andro_mirror',
++                                      src + engine_src,
++                                      dependencies: dependencies,
++                                      include_directories: [ src_dir,
++                                                             engine_include ],
++                                      install: false)
++endif
++
+ # <https://mesonbuild.com/Builtin-options.html#directories>
+ datadir = get_option('datadir') # by default 'share'
+ 

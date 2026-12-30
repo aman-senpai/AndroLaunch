@@ -98,11 +98,12 @@ final class FinderServiceProvider: NSObject {
     /// ADB has authorized).
     private func preferredDevice() -> AndroidDevice? {
         let viewModel = DependencyContainer.shared.menuViewModel
+        let connected = viewModel.devices.filter(\.isConnected)
         if let currentDeviceID = viewModel.currentDeviceID,
-            let recent = viewModel.devices.first(where: { $0.id == currentDeviceID })
+            let recent = connected.first(where: { $0.id == currentDeviceID })
         {
             return recent
         }
-        return viewModel.devices.first
+        return connected.first
     }
 }

@@ -1,0 +1,25 @@
+# Mach-O dependency allowlist for shipped AndroLaunch dylibs.
+# native/deps/scripts/macho-deps.sh check --mode strict --allowlist <file>
+# fails any @loader_path dependency whose basename is not listed here.
+# Every entry must be built from pinned sources (see pins.env files) and
+# shipped under Contents/Frameworks. No Homebrew /opt/homebrew path ever.
+libandro_mirror.dylib
+libandro_adb.dylib
+libSDL3.0.dylib
+libSDL3.dylib
+libavcodec.dylib
+libavformat.dylib
+libavutil.dylib
+libswresample.dylib
+libswscale.dylib
+libavcodec.*.dylib
+libavformat.*.dylib
+libavutil.*.dylib
+libswresample.*.dylib
+libswscale.*.dylib
+libdav1d.*.dylib
+# ffmpeg component libs if built as separate dylibs:
+libavfilter.*.dylib
+libpostproc.*.dylib
+libswscale.*.dylib
+libavdevice.*.dylib

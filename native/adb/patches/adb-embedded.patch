@@ -1,0 +1,75 @@
+--- a/vendor/adb/client/main.cpp
++++ b/vendor/adb/client/main.cpp
+@@ -80,6 +80,16 @@
+     void* p = ::operator new(1);
+     // The analyzer is upset about this leaking. NOLINTNEXTLINE
+     LOG(INFO) << "leaking pointer " << p;
++}
++
++static bool g_adb_embedded_mode = false;
++
++extern "C" void adb_set_embedded_mode(int enabled) {
++    g_adb_embedded_mode = enabled != 0;
++}
++
++extern "C" int adb_is_embedded_mode() {
++    return g_adb_embedded_mode ? 1 : 0;
+ }
+ 
+ // one_device: if null, server owns all devices, else server owns only
+@@ -108,7 +118,9 @@
+     // act like Ctrl-C.
+     signal(SIGBREAK, [](int) { raise(SIGINT); });
+ #endif
+-    signal(SIGINT, [](int) { fdevent_run_on_looper([]() { exit(0); }); });
++    if (!g_adb_embedded_mode) {
++        signal(SIGINT, [](int) { fdevent_run_on_looper([]() { exit(0); }); });
++    }
+ 
+     if (one_device) {
+         transport_set_one_device(one_device);
+@@ -129,7 +141,9 @@
+         setup_daemon_logging();
+     }
+ 
+-    atexit(adb_server_cleanup);
++    if (!g_adb_embedded_mode) {
++        atexit(adb_server_cleanup);
++    }
+ 
+     init_reconnect_handler();
+ 
+--- a/vendor/adb/adb.cpp
++++ b/vendor/adb/adb.cpp
+@@ -62,6 +62,8 @@
+ #include "socket_spec.h"
+ #include "sysdeps/chrono.h"
+ #include "transport.h"
++
++extern "C" int adb_is_embedded_mode();
+ 
+ #if !ADB_HOST
+ #include <sys/capability.h>
+@@ -810,6 +812,11 @@
+ }
+ 
+ int launch_server(const std::string& socket_spec, const char* one_device) {
++    if (adb_is_embedded_mode()) {
++        // The embedding application owns the in-process server; never exec.
++        fprintf(stderr, "adb: embedded mode refuses to launch an external server\n");
++        return -1;
++    }
+ #if defined(_WIN32)
+     /* we need to start the server in the background                    */
+     /* we create a PIPE that will be used to wait for the server's "OK" */
+@@ -1289,6 +1296,10 @@
+             SendOkay(reply_fd);
+ 
+             // Rely on process exit to close the socket for us.
++            if (adb_is_embedded_mode()) {
++                fdevent_terminate_loop();
++                return HostRequestResult::Handled;
++            }
+             exit(0);
+         }
+     }

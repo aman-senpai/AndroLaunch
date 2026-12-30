@@ -123,8 +123,11 @@ final class PanelFeatureSurface: ObservableObject {
         guard let device = connectedDevice(id: deviceID) else {
             return .failure("Connect a phone before mirroring its screen.")
         }
-        DependencyContainer.shared.deviceRepository.mirrorDevice(deviceID: device.id)
-        return .ok("Starting the mirror for \(device.name)…")
+        if MirrorWindowController.shared.present(serial: device.id, displayName: device.name) {
+            return .ok("Starting the in-process mirror for \(device.name)…")
+        }
+        return .failure("A mirror window is already active. Close it before opening another.")
+
     }
 
     func openMirrorControls(deviceID: String?) -> PanelFeatureFeedback {
@@ -209,7 +212,7 @@ final class PanelFeatureSurface: ObservableObject {
         }
         let viewModel = container.menuViewModel
         if command.isHostCommand {
-            viewModel.runHostShellCommand(command.command)
+            viewModel.runHostShellCommand(command.command, for: device.id)
             return .ok("Ran \(command.name) on this Mac.")
         }
         viewModel.runBackgroundShellCommand(command.command, for: device.id)
@@ -354,12 +357,6 @@ final class PanelFeatureSurface: ObservableObject {
             return
         }
         startIfNeeded()
-        guard let adbPath = DependencyContainer.shared.adb.adbPath else {
-            completion(
-                .failure("ADB isn't available yet. Finish setup in Preferences, then try again."))
-            return
-        }
-
         let pictures = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Pictures/AndroLaunch", isDirectory: true)
         let formatter = DateFormatter()
@@ -370,34 +367,18 @@ final class PanelFeatureSurface: ObservableObject {
             "\(safeName) \(formatter.string(from: Date())).png")
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: adbPath)
-            process.arguments = ["-s", device.id, "exec-out", "screencap", "-p"]
-            let output = Pipe()
-            let errors = Pipe()
-            process.standardOutput = output
-            process.standardError = errors
-
             do {
-                try process.run()
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                let errorData = errors.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-
+                let data = try AdbBridge.shared.execOutSynchronously(
+                    serial: device.id, command: "screencap -p", timeout: 30)
                 let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
                 let isPNG =
                     data.count >= pngSignature.count
                     && Array(data.prefix(pngSignature.count)) == pngSignature
-
-                guard process.terminationStatus == 0, isPNG else {
-                    let message = String(data: errorData, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isPNG else {
                     DispatchQueue.main.async {
                         completion(
                             .failure(
-                                message?.isEmpty == false
-                                    ? "Screenshot failed: \(message!)"
-                                    : "The phone returned no screenshot. Update Android Platform Tools and try again."))
+                                "The phone returned no screenshot. Unlock it and try again."))
                     }
                     return
                 }

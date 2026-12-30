@@ -18,7 +18,7 @@ struct DashboardSettingsView: View {
     @State private var clipboardEnabled = false
     @State private var resolution = 900
 
-    /// scrcpy's `-m` values the Hub's Settings surface also exposes.
+    /// maxSize values the Hub's Settings surface also exposes.
     private let qualities: [Int] = [1080, 900, 720, 480]
 
     var body: some View {
@@ -44,6 +44,7 @@ struct DashboardSettingsView: View {
             }
 
             qualityCard
+
 
             // The complete Settings surface renders inline in the panel — no
             // separate Hub window or "Open full Settings" link.

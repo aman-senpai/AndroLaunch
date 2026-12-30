@@ -42,10 +42,7 @@
 				<string>public.item</string>
 			</array>
 			<key>NSRequiredContext</key>
-			<dict>
-				<key>NSTextContent</key>
-				<string>NSPasteboardTypeFileURL</string>
-			</dict>
+			<dict/>
 			<key>NSReturnTypes</key>
 			<array/>
 		</dict>

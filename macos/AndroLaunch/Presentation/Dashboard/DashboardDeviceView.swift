@@ -292,7 +292,7 @@ struct DevicePanelContext {
         camera.deviceID = device?.id
         camera.deviceName = device?.name
         camera.isDeviceConnected = true
-        camera.isScrcpyAvailable = true
+        camera.isNativeAvailable = true
         camera.extensionStatus = .unavailable("Requires a signed camera extension.")
         return DevicePanelContext(
             device: device,

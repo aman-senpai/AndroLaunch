@@ -1616,7 +1616,7 @@ private struct AvdRowView: View {
                 isHovering = showLaunchFlagsPopover || hovering
             }
         }
-        .onChange(of: showLaunchFlagsPopover) { newValue in
+        .onChange(of: showLaunchFlagsPopover) { _, newValue in
             if !newValue {
                 isHovering = false
             }

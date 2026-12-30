@@ -2,10 +2,11 @@
 //  AppWindowController.swift
 //  AndroLaunch
 //
-//  Per-app phone windows ("Frame Mode"). One scrcpy process per window:
-//  Android 14+ gets its own virtual display, Android 12–13 mirrors the main
-//  display with the app in front. The controller owns the window registry,
-//  honest failure reporting.
+//  Per-app phone windows ("Frame Mode"). One in-process MirrorWindowController
+//  per window: Android 14+ gets its own virtual display, Android 12–13 mirrors
+//  the main display with the app in front. The controller owns the window
+//  registry and honest failure reporting. No scrcpy or adb executable is
+//  launched from this path.
 //
 
 import AppKit
@@ -19,11 +20,14 @@ struct OpenAppWindow: Identifiable, Equatable {
     let appName: String
     let mode: AppLaunchMode
     var openedAt: Date
-    /// `true` when the window is backed by a scrcpy virtual display (Android 14+).
+    /// `true` when the window is backed by a virtual display (Android 14+).
     var isVirtualDisplay: Bool = false
-    var processIdentifier: Int32? = nil
+    /// Last engine state reported for this window (1 connecting, 2 live,
+    /// 3 stopped, 4 disconnect, 5 error).
+    var state: Int = 1
 
     var displayName: String { appName.isEmpty ? packageID : appName }
+    var isLive: Bool { state == 2 }
 }
 
 final class AppWindowController: ObservableObject {
@@ -36,7 +40,8 @@ final class AppWindowController: ObservableObject {
     @Published private(set) var lastNotice: String?
     @Published private(set) var isOpening = false
 
-    private var processes: [String: Process] = [:]
+    private var windowControllers: [String: MirrorWindowController] = [:]
+    private var windowTokens: [String: UUID] = [:]
     private var terminationObservers: [NSObjectProtocol] = []
 
     private init() {
@@ -130,6 +135,19 @@ final class AppWindowController: ObservableObject {
             lastError = "\(appName.isEmpty ? packageID : appName) already has a window open on \(device.name)."
             return false
         }
+        if MirrorWindowController.shared.isPresenting {
+            lastError = "A mirror window is already open. Close it before opening an app window."
+            return false
+        }
+        if CameraController.shared.isPreviewing {
+            lastError = "The camera preview is using the mirror engine. Stop it before opening an app window."
+            return false
+        }
+        if let active = openWindows.first {
+            lastError =
+                "\(active.displayName) is already open. The in-process engine runs one window at a time; close it first."
+            return false
+        }
 
         // Settings → Fusion mode → Frame Mode is a real preference. Turning it off
         // makes every app open as a normal screen mirror, including deep links.
@@ -141,69 +159,60 @@ final class AppWindowController: ObservableObject {
             settingNotice = "Frame Mode is off in Settings; opened as Screen Mirroring."
         }
 
-        let scrcpyPath = resolveScrcpyPath()
-        guard let scrcpyPath else {
-            lastError = "scrcpy isn't installed. Install it with `brew install scrcpy`, then try again."
-            return false
-        }
-
         let behavior = self.behavior(for: device)
         // Screen mirroring always uses the main display; only Frame Mode can ask
         // for a dedicated virtual display.
         let useVirtualDisplay = effectiveMode == .meldWindow && behavior.isVirtualDisplay
-        let adbPath = DependencyContainer.shared.adb.adbPath
         let resolution = DependencyContainer.shared.deviceRepository.getResolution(for: device.id)
         let audioEnabled = DependencyContainer.shared.deviceRepository.isAudioEnabled(for: device.id)
+        let clipboardEnabled = DependencyContainer.shared.deviceRepository.isClipboardEnabled(
+            for: device.id)
+        let flexDisplay =
+            useVirtualDisplay
+            && DependencyContainer.shared.deviceRepository.isFlexDisplayEnabled(for: device.id)
 
-        var arguments: [String] = [
-            "--serial", sanitizedSerial(device.id),
-            "--window-title", "\(appName.isEmpty ? packageID : appName) — \(device.name)",
-        ]
+        let title = "\(appName.isEmpty ? packageID : appName) — \(device.name)"
+        var configuration = MirrorSessionConfiguration()
+        configuration.windowTitle = title
+        configuration.maxSize = max(0, resolution)
+        configuration.audio = audioEnabled
+        configuration.clipboardAutosync = clipboardEnabled
+        configuration.startApp = packageID
         if useVirtualDisplay {
-            arguments.append("--new-display")
-            if resolution > 0 {
-                arguments.append(contentsOf: ["-m", "\(resolution)"])
-            }
-            arguments.append("--start-app=\(packageID)")
-        } else {
-            arguments.append("--start-app=\(packageID)")
-            if resolution > 0 {
-                arguments.append(contentsOf: ["-m", "\(resolution)"])
-            }
+            // Empty string asks scrcpy for its default virtual-display size;
+            // `maxSize` still constrains the encoded video.
+            configuration.newDisplay = ""
+            configuration.flexDisplay = flexDisplay
         }
-        if !audioEnabled { arguments.append("--no-audio") }
-        if !DependencyContainer.shared.deviceRepository.isClipboardEnabled(for: device.id) {
-            arguments.append("--no-clipboard-autosync")
-        }
-        if let adbPath { arguments.append(contentsOf: ["--adb", adbPath]) }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: scrcpyPath)
-        process.arguments = arguments
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        process.standardOutput = Pipe()
 
         let windowID = "\(device.id)-\(packageID)"
-        process.terminationHandler = { [weak self] process in
-            // scrcpy can fail immediately (old version, unknown option, phone
-            // busy). Read what it said before deciding how to report it.
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let raw = String(data: data, encoding: .utf8) ?? ""
-            DispatchQueue.main.async {
-                self?.handleTermination(
-                    windowID: windowID, status: process.terminationStatus, rawOutput: raw)
-            }
-        }
+        let token = UUID()
+        let controller = MirrorWindowController()
+        windowControllers[windowID] = controller
+        windowTokens[windowID] = token
+        isOpening = true
 
-        do {
-            try process.run()
-        } catch {
-            lastError = "Couldn't start scrcpy: \(error.localizedDescription)"
+        let accepted = controller.present(
+            serial: device.id,
+            displayName: device.name,
+            configuration: configuration,
+            onState: { [weak self] state in
+                self?.engineStateChanged(windowID: windowID, token: token, state: state)
+            },
+            onFinished: { [weak self] result, error in
+                self?.engineFinished(
+                    windowID: windowID, token: token, result: result, error: error)
+            })
+
+        isOpening = false
+        guard accepted else {
+            windowControllers[windowID] = nil
+            windowTokens[windowID] = nil
+            lastError =
+                "The in-process engine couldn't open this app window. Close any other mirror window and try again."
             return false
         }
 
-        processes[windowID] = process
         openWindows.append(
             OpenAppWindow(
                 deviceID: device.id,
@@ -212,7 +221,7 @@ final class AppWindowController: ObservableObject {
                 mode: effectiveMode,
                 openedAt: Date(),
                 isVirtualDisplay: useVirtualDisplay,
-                processIdentifier: process.processIdentifier))
+                state: 1))
 
         lastError = nil
         if effectiveMode == .meldWindow, case .mainDisplayFallback(let reason) = behavior {
@@ -234,17 +243,24 @@ final class AppWindowController: ObservableObject {
 
     /// Brings an existing app window to the front (handoff row).
     func activate(_ window: OpenAppWindow) {
-        guard let identifier = window.processIdentifier else { return }
-        NSRunningApplication(processIdentifier: pid_t(identifier))?.activate(options: [])
+        NSApp.activate(ignoringOtherApps: true)
+        let title = windowTitle(for: window)
+        for candidate in NSApp.windows where candidate.title == title {
+            candidate.makeKeyAndOrderFront(nil)
+            return
+        }
     }
 
     // MARK: - Close
 
     func closeApp(_ window: OpenAppWindow) {
-        if let process = processes.removeValue(forKey: window.id) {
-            process.terminate()
+        windowTokens[window.id] = nil
+        guard let controller = windowControllers.removeValue(forKey: window.id) else {
+            openWindows.removeAll { $0.id == window.id }
+            return
         }
         openWindows.removeAll { $0.id == window.id }
+        controller.stop()
     }
 
     func closeApp(packageID: String, deviceID: String) {
@@ -259,11 +275,11 @@ final class AppWindowController: ObservableObject {
     }
 
     func closeAll() {
-        let active = processes
-        processes.removeAll()
+        let controllers = windowControllers
+        windowControllers.removeAll()
         openWindows.removeAll()
-        for (_, process) in active where process.isRunning {
-            process.terminate()
+        for (_, controller) in controllers {
+            controller.stop()
         }
     }
 
@@ -272,41 +288,47 @@ final class AppWindowController: ObservableObject {
     func clearError() { lastError = nil }
     func clearNotice() { lastNotice = nil }
 
-    // MARK: - Internals
+    // MARK: - Engine callbacks
 
-    private func handleTermination(windowID: String, status: Int32, rawOutput: String) {
-        let wasTracked = openWindows.contains { $0.id == windowID }
-        guard wasTracked || processes[windowID] != nil else { return }
-        processes.removeValue(forKey: windowID)
-        openWindows.removeAll { $0.id == windowID }
+    private func engineStateChanged(windowID: String, token: UUID, state: Int) {
+        guard windowTokens[windowID] == token else { return }
+        guard let index = openWindows.firstIndex(where: { $0.id == windowID }) else { return }
+        if openWindows[index].state != state {
+            openWindows[index].state = state
+        }
+    }
 
-        guard status != 0 else { return }
-        let detail = rawOutput
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty && !$0.hasPrefix("INFO:") }
-        let reason = detail ?? rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func engineFinished(
+        windowID: String, token: UUID, result: Int, error: String?
+    ) {
+        guard windowTokens[windowID] == token else { return }
+        guard result != 0 else {
+            // Deliberate stop / clean end: forget the window (it closed).
+            windowTokens[windowID] = nil
+            let controller = windowControllers.removeValue(forKey: windowID)
+            let wasTracked = openWindows.contains { $0.id == windowID }
+            openWindows.removeAll { $0.id == windowID }
+            guard controller != nil || wasTracked else { return }
+            return
+        }
+        // Disconnect / error: the mirror window stays open showing its
+        // disconnected overlay (with Reconnect), so keep tracking it until
+        // the user closes it. Only surface the error when there is no
+        // window to show it in.
+        guard windowControllers[windowID] != nil
+            || openWindows.contains(where: { $0.id == windowID })
+        else { return }
+        let detail = error?.trimmingCharacters(in: .whitespacesAndNewlines)
         lastError =
-            reason.isEmpty
-            ? "The app window closed unexpectedly (scrcpy exited with code \(status))."
-            : "The app window couldn't open: \(reason)"
+            (detail?.isEmpty == false)
+            ? "The app window lost its connection: \(detail!)"
+            : "The app window lost its connection (engine result \(result))."
     }
 
-    private func resolveScrcpyPath() -> String? {
-        let service = DependencyContainer.shared.scrcpyService
-        if let path = service.scrcpyPath, FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-        if let detected = service.detectScrcpyPath(),
-            FileManager.default.isExecutableFile(atPath: detected)
-        {
-            return detected
-        }
-        return AppConstants.scrcpyPaths.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    private func sanitizedSerial(_ serial: String) -> String {
-        // Bonjour services sometimes expose a trailing-dot hostname.
-        serial.replacingOccurrences(of: ".:", with: ":")
+    private func windowTitle(for window: OpenAppWindow) -> String {
+        let deviceName =
+            HubStore.shared.devices.first(where: { $0.id == window.deviceID })?.name
+            ?? window.deviceID
+        return "\(window.displayName) — \(deviceName)"
     }
 }

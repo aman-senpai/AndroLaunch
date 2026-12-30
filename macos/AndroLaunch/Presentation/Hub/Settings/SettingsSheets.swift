@@ -343,6 +343,7 @@ struct SettingsFeatureAlertsSheet: View {
 struct SettingsCameraSheet: View {
     @ObservedObject var camera: CameraController
     @Environment(\.dismiss) private var dismiss
+    @State private var usbWebcamDeviceID: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -354,13 +355,71 @@ struct SettingsCameraSheet: View {
             .padding(.top, 14)
 
             ScrollView(.vertical, showsIndicators: false) {
-                CameraSettingsRows(state: camera.state, actions: camera.actions)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 18)
+                VStack(alignment: .leading, spacing: 18) {
+                    CameraSettingsRows(state: camera.state, actions: camera.actions)
+                    webcamOptions
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 18)
             }
         }
         .frame(width: 540, height: 640)
         .background(HubColor.background)
+        .confirmationDialog(
+            "Switch the phone to USB Webcam mode?",
+            isPresented: Binding(
+                get: { usbWebcamDeviceID != nil },
+                set: { if !$0 { usbWebcamDeviceID = nil } }),
+            titleVisibility: .visible,
+            presenting: usbWebcamDeviceID
+        ) { id in
+            Button("Switch to USB Webcam") {
+                camera.requestUSBWebcam(deviceID: id)
+            }
+        } message: { _ in
+            Text("This may disconnect USB debugging. Restore the previous mode in Android’s USB preferences when you finish.")
+        }
+    }
+
+    private var webcamOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HubSectionHeader("Use in call apps")
+            HubActionButton(
+                title: camera.isSwitchingUSBWebcam ? "Checking phone…" : "Switch to USB Webcam",
+                icon: "cable.connector",
+                style: .secondary,
+                enabled: camera.state.canPreview && !camera.isPreviewing && !camera.isSwitchingUSBWebcam
+            ) {
+                usbWebcamDeviceID = camera.state.deviceID
+            }
+            HubNote(text: "On supported phones, connect a USB data cable and choose the phone in your Mac app’s camera picker. You can also select Webcam in Android’s USB preferences.")
+            if let obs = NSWorkspace.shared.urlForApplication(
+                withBundleIdentifier: "com.obsproject.obs-studio")
+            {
+                HubActionButton(title: "Open OBS Studio", icon: "arrow.up.forward.app", style: .secondary) {
+                    NSWorkspace.shared.openApplication(at: obs, configuration: .init())
+                }
+            } else {
+                Link("Get OBS Studio", destination: URL(string: "https://obsproject.com/download")!)
+            }
+            HubNote(text: "For other phones, start the preview above. In OBS, add a macOS Screen Capture source in Window Capture mode, choose AndroLaunch Camera, and start Virtual Camera. Select OBS Virtual Camera in your call app.")
+            Link("Get BlackHole 2ch", destination: URL(string: "https://existential.audio/blackhole/")!)
+            HubNote(text: "For the phone mic, install BlackHole 2ch, enable microphone routing above and start or restart the preview. Select BlackHole 2ch as your call app’s microphone and keep its speaker output on headphones or speakers.")
+            HubActionButton(
+                title: camera.isMicrophoneRunning ? "Stop Phone Mic" : "Start Phone Mic Only",
+                icon: camera.isMicrophoneRunning ? "stop.fill" : "mic",
+                style: .secondary,
+                enabled: camera.isMicrophoneRunning
+                    || (camera.state.canPreview && !camera.isPreviewing && !camera.isSwitchingUSBWebcam)
+            ) {
+                if camera.isMicrophoneRunning {
+                    camera.stopMicrophone()
+                } else if let id = camera.state.deviceID {
+                    camera.startMicrophone(deviceID: id)
+                }
+            }
+            HubNote(text: "Use Mic Only with USB Webcam mode. Pair over wireless debugging if the phone drops its USB debugging connection.")
+        }
     }
 }
 
@@ -382,9 +441,9 @@ struct SettingsLicensesSheet: View {
             detail: "Screen mirroring, camera and virtual displays. Apache License 2.0.",
             url: "https://github.com/Genymobile/scrcpy"),
         Credit(
-            title: "Android platform-tools (ADB)",
-            detail: "Device transport and shell access. Android SDK license.",
-            url: "https://developer.android.com/tools/releases/platform-tools"),
+            title: "Android Open Source Project ADB",
+            detail: "Source-built device transport and shell access. Apache License 2.0.",
+            url: "https://android.googlesource.com/platform/packages/modules/adb/"),
         Credit(
             title: "AndroLaunch Comp",
             detail: "First-party Android companion installed over ADB. Part of AndroLaunch.",

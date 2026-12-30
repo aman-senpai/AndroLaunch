@@ -417,71 +417,24 @@ final class StorageService: ObservableObject {
 
     // MARK: - Bounded adb shell
 
-    /// Runs one adb shell command on a utility queue and kills it after `timeout`.
-    /// Output is drained concurrently so a chatty command cannot fill the pipe.
-    /// Completions always arrive on the main thread.
+    /// Runs one device shell command through the in-process adb bridge and
+    /// aborts it after `timeout`. Completions always arrive on the main thread.
     private func runADBShell(
         deviceID: String,
         command: String,
         timeout: TimeInterval,
         completion: @escaping (String?) -> Void
     ) {
-        guard let adbPath = DependencyContainer.shared.adb.adbPath else {
-            DispatchQueue.main.async { completion(nil) }
-            return
-        }
         DispatchQueue.global(qos: .utility).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: adbPath)
-            process.arguments = ["-s", deviceID, "shell", command]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = Pipe()
-
-            var buffer = Data()
-            let bufferLock = NSLock()
-            let handle = pipe.fileHandleForReading
-            handle.readabilityHandler = { fileHandle in
-                let chunk = fileHandle.availableData
-                bufferLock.lock()
-                defer { bufferLock.unlock() }
-                if chunk.isEmpty {
-                    fileHandle.readabilityHandler = nil
-                } else {
-                    buffer.append(chunk)
-                }
-            }
-
+            let text: String?
             do {
-                try process.run()
+                let result = try AdbBridge.shared.shellOutputSynchronously(
+                    serial: deviceID, command: command, timeout: timeout)
+                text = result.combinedText
             } catch {
-                handle.readabilityHandler = nil
-                DispatchQueue.main.async { completion(nil) }
-                return
+                text = nil
             }
-
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning, Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            let timedOut = process.isRunning
-            if timedOut {
-                process.terminate()
-                Thread.sleep(forTimeInterval: 0.2)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
-            process.waitUntilExit()
-            Thread.sleep(forTimeInterval: 0.05)
-            bufferLock.lock()
-            handle.readabilityHandler = nil
-            buffer.append(handle.availableData)
-            let collected = buffer
-            bufferLock.unlock()
-
-            let text = String(data: collected, encoding: .utf8)
-            DispatchQueue.main.async {
-                completion(timedOut && (text ?? "").isEmpty ? nil : text)
-            }
+            DispatchQueue.main.async { completion(text) }
         }
     }
 

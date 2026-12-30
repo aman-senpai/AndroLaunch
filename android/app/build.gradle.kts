@@ -12,18 +12,22 @@ android {
         applicationId = "com.senpai.androlaunch.companion"
         minSdk = 26
         targetSdk = 33
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
-    // Keep the long-standing debug identity from the pre-Gradle build so existing
-    // installs update in place and the macOS app's bundled APK keeps its signer.
+    // Never silently sign a production APK with the development identity.
     signingConfigs {
-        getByName("debug") {
-            storeFile = rootProject.file("debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        if (rootProject.file("debug.keystore").exists()) {
+            getByName("debug").storeFile = rootProject.file("debug.keystore")
+        }
+        System.getenv("COMPANION_KEYSTORE")?.let { path ->
+            create("production") {
+                storeFile = file(path)
+                storePassword = requireNotNull(System.getenv("COMPANION_STORE_PASSWORD"))
+                keyAlias = requireNotNull(System.getenv("COMPANION_KEY_ALIAS"))
+                keyPassword = requireNotNull(System.getenv("COMPANION_KEY_PASSWORD"))
+            }
         }
     }
 
@@ -33,7 +37,8 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            signingConfig = signingConfigs.findByName("production")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

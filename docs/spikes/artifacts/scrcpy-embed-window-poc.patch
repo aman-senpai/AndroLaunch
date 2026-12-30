@@ -1,0 +1,348 @@
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/app/meson.build /tmp/scrcpy-5.0.1/app/meson.build
+--- scrcpy-clean/app/meson.build	2026-10-08 12:11:27
++++ /tmp/scrcpy-5.0.1/app/meson.build	2026-11-10 23:34:58
+@@ -241,6 +241,21 @@
+            install: true,
+            c_args: [])
+ 
++# Embeddable library + proof-of-concept host (macOS). main() is renamed so a
++# host process can call the scrcpy CLI entry point in-process.
++if host_machine.system() == 'darwin'
++    scrcpy_lib = static_library('scrcpy_lib', src,
++                                dependencies: dependencies,
++                                include_directories: src_dir,
++                                c_args: ['-Dmain=scrcpy_cli_main'])
++    executable('embed-host', 'poc/embed_host.m',
++               link_with: scrcpy_lib,
++               dependencies: dependencies,
++               include_directories: src_dir,
++               c_args: ['-fobjc-arc'],
++               link_args: ['-framework', 'Cocoa'])
++endif
++
+ # <https://mesonbuild.com/Builtin-options.html#directories>
+ datadir = get_option('datadir') # by default 'share'
+ 
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/app/poc/embed_host.m /tmp/scrcpy-5.0.1/app/poc/embed_host.m
+--- scrcpy-clean/app/poc/embed_host.m	1970-01-01 05:30:00
++++ /tmp/scrcpy-5.0.1/app/poc/embed_host.m	2026-11-10 23:39:40
+@@ -0,0 +1,123 @@
++// Proof-of-concept host: our own AppKit frame with an embedded scrcpy surface.
++#import <Cocoa/Cocoa.h>
++#import <unistd.h>
++
++int scrcpy_cli_main(int argc, char *argv[]);
++void sc_screen_set_embedded_native_view(void *native_view);
++
++int main(int argc, char *argv[]) {
++    @autoreleasepool {
++        [NSApplication sharedApplication];
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
++
++        NSRect rect = NSMakeRect(120, 80, 420, 780);
++        NSWindow *window = [[NSWindow alloc]
++            initWithContentRect:rect
++                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
++                                 NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
++                        backing:NSBackingStoreBuffered
++                          defer:NO];
++        window.title = @"AndroLaunch — Custom Frame (embedded scrcpy PoC)";
++
++        // Custom frame: an app-styled header strip above the video surface.
++        NSView *content = window.contentView;
++        CGFloat barHeight = 52;
++
++        NSView *header = [[NSView alloc] initWithFrame:NSMakeRect(0, rect.size.height - barHeight,
++                                                                  rect.size.width, barHeight)];
++        header.wantsLayer = YES;
++        header.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.09 green:0.10 blue:0.13 alpha:1.0].CGColor;
++        header.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
++        [content addSubview:header];
++
++        NSTextField *title = [NSTextField labelWithString:@"My own frame — device mirror"];
++        title.textColor = [NSColor whiteColor];
++        title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++        title.frame = NSMakeRect(16, 18, 260, 18);
++        [header addSubview:title];
++
++        NSButton *button = [NSButton buttonWithTitle:@"Custom button"
++                                              target:nil
++                                              action:nil];
++        button.frame = NSMakeRect(rect.size.width - 130, 14, 114, 24);
++        button.autoresizingMask = NSViewMinXMargin;
++        [header addSubview:button];
++
++        NSView *surface = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, rect.size.width,
++                                                                   rect.size.height - barHeight)];
++        surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++        [content addSubview:surface];
++
++        [window makeKeyAndOrderFront:nil];
++        [NSApp activateIgnoringOtherApps:YES];
++
++        // Give AppKit one pass so the view has a window/layer.
++        [NSApp nextEventMatchingMask:NSEventMaskAny
++                           untilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]
++                              inMode:NSDefaultRunLoopMode
++                             dequeue:YES];
++
++        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:NO block:^(NSTimer *t) {
++            NSView *host = window.contentView;
++            NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, host.bounds.size.height - 52,
++                                                                   host.bounds.size.width, 52)];
++            bar.wantsLayer = YES;
++            bar.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.09 green:0.10 blue:0.13 alpha:0.96].CGColor;
++            bar.layer.zPosition = 100;
++            [host addSubview:bar];
++            NSTextField *label = [NSTextField labelWithString:@"AndroLaunch custom frame"];
++            label.textColor = [NSColor whiteColor];
++            label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++            label.frame = NSMakeRect(16, 18, 300, 18);
++            [bar addSubview:label];
++            NSButton *btn = [NSButton buttonWithTitle:@"Controls" target:nil action:nil];
++            btn.frame = NSMakeRect(host.bounds.size.width - 110, 14, 94, 24);
++            [bar addSubview:btn];
++        }];
++
++        sc_screen_set_embedded_native_view((__bridge void *)content);
++
++        // SDL replaces the window's contentView when wrapping it; add our
++        // chrome after the video surface exists (main run loop is pumped by
++        // SDL's event loop).
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
++                       dispatch_get_main_queue(), ^{
++            NSView *host = window.contentView;
++            NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, host.bounds.size.height - 52,
++                                                                   host.bounds.size.width, 52)];
++            bar.wantsLayer = YES;
++            bar.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.09 green:0.10 blue:0.13 alpha:0.96].CGColor;
++            bar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
++            [host addSubview:bar];
++
++            NSTextField *label = [NSTextField labelWithString:@"AndroLaunch custom frame"];
++            label.textColor = [NSColor whiteColor];
++            label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++            label.frame = NSMakeRect(16, 18, 300, 18);
++            [bar addSubview:label];
++
++            NSButton *btn = [NSButton buttonWithTitle:@"Controls" target:nil action:nil];
++            btn.frame = NSMakeRect(host.bounds.size.width - 110, 14, 94, 24);
++            btn.autoresizingMask = NSViewMinXMargin;
++            [bar addSubview:btn];
++        });
++
++        char *serial = NULL;
++        if (argc > 1) {
++            serial = argv[1];
++        }
++        char *scrcpy_argv[8];
++        int n = 0;
++        scrcpy_argv[n++] = "scrcpy";
++        scrcpy_argv[n++] = "--no-audio";
++        scrcpy_argv[n++] = "--window-title";
++        scrcpy_argv[n++] = "embedded-poc";
++        if (serial) {
++            scrcpy_argv[n++] = "--serial";
++            scrcpy_argv[n++] = serial;
++        }
++        scrcpy_argv[n] = NULL;
++
++        return scrcpy_cli_main(n, scrcpy_argv);
++    }
++}
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/app/src/screen.c /tmp/scrcpy-5.0.1/app/src/screen.c
+--- scrcpy-clean/app/src/screen.c	2026-10-08 12:11:27
++++ /tmp/scrcpy-5.0.1/app/src/screen.c	2026-11-10 23:37:53
+@@ -506,6 +506,13 @@
+     return SC_SINK_OK;
+ }
+ 
++static void *embedded_native_view;
++
++void
++sc_screen_set_embedded_native_view(void *native_view) {
++    embedded_native_view = native_view;
++}
++
+ static enum sc_sink_result
+ sc_screen_frame_sink_push_session(struct sc_frame_sink *sink,
+                                   const struct sc_stream_session *session) {
+@@ -529,6 +536,7 @@
+ 
+     screen->video = params->video;
+     screen->camera = params->camera;
++    screen->embedded = embedded_native_view != NULL;
+     screen->window_aspect_ratio_lock = params->window_aspect_ratio_lock;
+     screen->render_fit = params->render_fit;
+     screen->flex_display = params->flex_display;
+@@ -573,7 +581,10 @@
+     }
+ 
+     // Always create the window hidden to prevent blinking during initialization
+-    uint32_t window_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
++    uint32_t window_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
++    if (!embedded_native_view) {
++        window_flags |= SDL_WINDOW_HIDDEN;
++    }
+     if (params->always_on_top) {
+         window_flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+     }
+@@ -606,8 +617,14 @@
+     }
+ 
+     // The window will be positioned and sized on first video frame
+-    screen->window =
+-        sc_sdl_create_window(title, x, y, width, height, window_flags);
++    if (embedded_native_view) {
++        screen->window = sc_sdl_create_window_embedded(title, width, height,
++                                                       window_flags,
++                                                       embedded_native_view);
++    } else {
++        screen->window =
++            sc_sdl_create_window(title, x, y, width, height, window_flags);
++    }
+     if (!screen->window) {
+         LOGE("Could not create window: %s", SDL_GetError());
+         goto error_destroy_fps_counter;
+@@ -771,6 +788,14 @@
+ 
+ static void
+ sc_screen_show_initial_window(struct sc_screen *screen) {
++    if (screen->embedded) {
++        // The embedder owns the host window: never resize, position, show or
++        // fullscreen it. Just mark the surface ready and compute the viewport.
++        screen->window_shown = true;
++        sc_screen_update_content_rect(screen);
++        return;
++    }
++
+     int x = screen->req.x != SC_WINDOW_POSITION_UNDEFINED
+           ? screen->req.x : (int) SDL_WINDOWPOS_CENTERED;
+     int y = screen->req.y != SC_WINDOW_POSITION_UNDEFINED
+@@ -900,7 +925,9 @@
+     assert(screen->video);
+ 
+     if (resize) {
+-        if (is_windowed(screen)) {
++        if (screen->embedded) {
++            // Never resize the embedder's window from a video-size change.
++        } else if (is_windowed(screen)) {
+             resize_for_content(screen, screen->content_size, new_content_size);
+         } else if (screen->flex_display) {
+             // Force a display resize, the client cannot resize in fullscreen
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/app/src/screen.h /tmp/scrcpy-5.0.1/app/src/screen.h
+--- scrcpy-clean/app/src/screen.h	2026-10-08 12:11:27
++++ /tmp/scrcpy-5.0.1/app/src/screen.h	2026-11-10 23:37:53
+@@ -37,6 +37,7 @@
+ 
+     bool video;
+     bool camera;
++    bool embedded; // the window wraps a native view owned by the embedder
+     bool window_aspect_ratio_lock;
+     bool flex_display;
+ 
+@@ -150,7 +151,17 @@
+ 
+     bool fullscreen;
+     bool start_fps_counter;
++
++    // When set, embed the video into this native view instead of creating a
++    // top-level window. The view is an NSView (macOS), HWND (Windows) or X11
++    // Window id (Linux). Used by AndroLaunch's custom frame.
++    void *native_view;
+ };
++
++// Set the native view used by the next sc_screen_init() when embedding.
++// Passing NULL restores normal top-level window creation.
++void
++sc_screen_set_embedded_native_view(void *native_view);
+ 
+ // initialize screen, create window, renderer and texture (window is hidden)
+ bool
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/app/src/util/sdl.c /tmp/scrcpy-5.0.1/app/src/util/sdl.c
+--- scrcpy-clean/app/src/util/sdl.c	2026-10-08 12:11:27
++++ /tmp/scrcpy-5.0.1/app/src/util/sdl.c	2026-11-10 23:34:49
+@@ -37,6 +37,52 @@
+     return window;
+ }
+ 
++SDL_Window *
++sc_sdl_create_window_embedded(const char *title, int64_t width,
++                              int64_t height, int64_t flags,
++                              void *native_view) {
++    SDL_PropertiesID props = SDL_CreateProperties();
++    if (!props) {
++        return NULL;
++    }
++
++    bool ok = SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
++                                    title);
++    ok &= SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
++                                flags);
++    if (native_view) {
++#if defined(__APPLE__)
++        ok &= SDL_SetPointerProperty(props,
++                SDL_PROP_WINDOW_CREATE_COCOA_VIEW_POINTER, native_view);
++#elif defined(_WIN32)
++        ok &= SDL_SetPointerProperty(props,
++                SDL_PROP_WINDOW_CREATE_WIN32_HWND_POINTER, native_view);
++#elif defined(__linux__)
++        /* X11: caller passes the X Window id in native_view. */
++        ok &= SDL_SetNumberProperty(props,
++                SDL_PROP_WINDOW_CREATE_X11_WINDOW_NUMBER,
++                (int64_t)(uintptr_t) native_view);
++#else
++        (void) native_view;
++        ok = false;
++#endif
++    } else {
++        ok &= SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER,
++                                    width);
++        ok &= SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER,
++                                    height);
++    }
++
++    if (!ok) {
++        SDL_DestroyProperties(props);
++        return NULL;
++    }
++
++    SDL_Window *window = SDL_CreateWindowWithProperties(props);
++    SDL_DestroyProperties(props);
++    return window;
++}
++
+ struct sc_size
+ sc_sdl_get_window_size(SDL_Window *window) {
+     int width;
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/app/src/util/sdl.h /tmp/scrcpy-5.0.1/app/src/util/sdl.h
+--- scrcpy-clean/app/src/util/sdl.h	2026-10-08 12:11:27
++++ /tmp/scrcpy-5.0.1/app/src/util/sdl.h	2026-11-10 23:34:49
+@@ -13,6 +13,13 @@
+ sc_sdl_create_window(const char *title, int64_t x, int64_t y, int64_t width,
+                      int64_t height, int64_t flags);
+ 
++// Wrap an existing native view (macOS NSView, Windows HWND, X11 Window) in an
++// SDL window instead of creating a top-level window. Used by embedders.
++SDL_Window *
++sc_sdl_create_window_embedded(const char *title, int64_t width,
++                              int64_t height, int64_t flags,
++                              void *native_view);
++
+ struct sc_size
+ sc_sdl_get_window_size(SDL_Window *window);
+ 
+diff -ruN --exclude=build --exclude=build-poc --exclude=app-orig scrcpy-clean/meson.build /tmp/scrcpy-5.0.1/meson.build
+--- scrcpy-clean/meson.build	2026-10-08 12:11:27
++++ /tmp/scrcpy-5.0.1/meson.build	2026-11-10 23:35:03
+@@ -7,6 +7,10 @@
+             'b_ndebug=if-release',
+         ])
+ 
++if host_machine.system() == 'darwin'
++    add_languages('objc', native: true)
++endif
++
+ add_project_arguments('-Wmissing-prototypes', language: 'c')
+ 
+ if get_option('compile_app')

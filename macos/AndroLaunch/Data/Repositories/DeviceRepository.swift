@@ -271,7 +271,7 @@ final class DeviceRepository: DeviceRepositoryProtocol {  // Conform to the prot
 
     // Dependencies (assuming these protocols are defined elsewhere, e.g., in a Service layer)
     private let adbService: ADBServiceProtocol  // Assuming ADBServiceProtocol is defined elsewhere
-    private let scrcpyService: ScrcpyServiceProtocol  // Assuming ScrcpyServiceProtocol is defined elsewhere
+
     private let emulatorService: EmulatorServiceProtocol
     private var cancellables = Set<AnyCancellable>()
 
@@ -296,11 +296,10 @@ final class DeviceRepository: DeviceRepositoryProtocol {  // Conform to the prot
 
     // Initialize with dependencies
     init(
-        adbService: ADBServiceProtocol, scrcpyService: ScrcpyServiceProtocol,
+        adbService: ADBServiceProtocol,
         emulatorService: EmulatorServiceProtocol
     ) {
         self.adbService = adbService
-        self.scrcpyService = scrcpyService
         self.emulatorService = emulatorService
         loadPreviousDevices()
         setupBindings()

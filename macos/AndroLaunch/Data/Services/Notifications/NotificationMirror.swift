@@ -520,7 +520,7 @@ final class NotificationMirror: NSObject, ObservableObject {
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self else { return }
+                guard self != nil else { return }
                 waitForCompanion(attempt + 1)
             }
         }
@@ -771,7 +771,7 @@ final class NotificationMirror: NSObject, ObservableObject {
             ? NotificationCategories.message
             : NotificationCategories.plain
 
-        let identifier = "androlaunch.\(device.stableID).\(record.key).\(record.postTime)"
+        let identifier = "androlaunch.\(device.stableID).\(record.key)"
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         let stableID = device.stableID
 

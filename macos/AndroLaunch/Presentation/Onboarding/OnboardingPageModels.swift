@@ -70,9 +70,10 @@ enum OnboardingCopy {
             icon: "sparkles"),
     ]
 
-    static let setupTitle = "Set up your Mac"
+    static let setupTitle = "Check your setup"
     static let setupBody =
-        "AndroLaunch uses two free, open-source tools. Both stay on this Mac."
+        "ADB and scrcpy are already included with AndroLaunch, so there's nothing to download. "
+        + "This step just verifies they're ready."
     static let completionTitle = "You're ready"
     static let localNote = "Local only — no account, no cloud, no telemetry."
 }
@@ -100,6 +101,23 @@ struct OnboardingSummaryItem: Identifiable {
 
 // MARK: - Presentation helpers
 
+/// Identifies which bundled tool a `DependencyStatus` describes, so the UI can
+/// name the version recorded in the app's tools manifest.
+enum OnboardingDependencyTool {
+    case adb
+    case mirrorEngine
+
+    var displayName: String {
+        switch self {
+        case .adb: return "adb"
+        case .mirrorEngine: return "mirror engine"
+        }
+    }
+
+    var bundledVersion: String? { nil }
+}
+
+
 extension DependencyStatus {
     /// Short badge for the setup cards.
     var onboardingBadge: (text: String, tone: String) {
@@ -118,6 +136,34 @@ extension DependencyStatus {
         case .found, .installed: return true
         default: return false
         }
+    }
+
+    /// True when a dependency resolved to the in-process adb backend, which has
+    /// no executable path (the reported value is the display token).
+    var onboardingIsEmbeddedBackend: Bool {
+        switch self {
+        case .found(let path), .installed(let path):
+            return path == AppConstants.embeddedADBLabel
+                || path == AppConstants.embeddedMirrorEngineLabel
+        case .checking, .notFound, .installing, .failed:
+            return false
+        }
+    }
+
+    var onboardingIsBundled: Bool { onboardingIsEmbeddedBackend }
+
+
+    func onboardingBundledSummary(for tool: OnboardingDependencyTool) -> String? {
+        guard onboardingIsEmbeddedBackend else { return nil }
+        return tool.displayName
+    }
+
+
+    /// Card caption for an included dependency, e.g.
+    /// "Included with AndroLaunch · adb 37.0.1"; nil when it is not bundled.
+    func onboardingSourceDetail(for tool: OnboardingDependencyTool) -> String? {
+        guard onboardingIsEmbeddedBackend else { return nil }
+        return "Embedded · runs inside AndroLaunch"
     }
 
     /// Install/skip affordances are only useful while the tool is missing or an

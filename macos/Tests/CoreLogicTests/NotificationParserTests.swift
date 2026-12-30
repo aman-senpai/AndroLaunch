@@ -63,8 +63,8 @@ func runNotificationParserTests() {
         expect(first?.isMedia == false, "normal notification is not media")
         expect(first?.displayText == "Alice — See you at 8", "display text combines title and body")
         expect(
-            first?.fingerprint == "0|com.whatsapp|42|null|10123|1699000000123",
-            "fingerprint is key plus post time")
+            first?.fingerprint == "0|com.whatsapp|42|null|10123",
+            "fingerprint is the stable notification key")
     }
 
     suite("NotificationDumpParser section handling") {

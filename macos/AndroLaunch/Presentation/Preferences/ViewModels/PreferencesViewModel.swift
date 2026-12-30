@@ -20,6 +20,10 @@ final class PreferencesViewModel: ObservableObject {
 
     var adbPath: String? { repository.adbPath }
 
+    /// Device communication uses the in-process adb library, so there is no
+    /// executable path to reveal or validate in Preferences.
+    var isUsingEmbeddedADB: Bool { DependencyContainer.shared.adb.isEmbeddedADB }
+
     internal let repository: any DeviceRepositoryProtocol
     private var cancellables = Set<AnyCancellable>()
 

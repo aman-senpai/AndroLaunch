@@ -36,11 +36,6 @@ final class DeviceLinkMonitor: ObservableObject {
 
     func refresh() {
         guard !preview, let adb, !isRefreshing else { return }
-        guard adb.adbPath != nil else {
-            entries = []
-            probeState = .failed("ADB was not found. Install Android platform-tools.")
-            return
-        }
         isRefreshing = true
         adb.executeADBCommand(arguments: ["devices", "-l"]) {
             [weak self] success, output, errorOutput in

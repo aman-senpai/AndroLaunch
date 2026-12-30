@@ -60,8 +60,9 @@ struct AndroidNotificationRecord: Equatable {
         actions.first(where: { $0.hasReply })?.index ?? -1
     }
 
-    /// Stable de-duplication fingerprint: key plus post time.
-    var fingerprint: String { "\(key)|\(postTime)" }
+    /// Stable de-duplication identity. `postTime` is a display value and can
+    /// vary between companion/dumpsys snapshots without making a new banner.
+    var fingerprint: String { key }
 
     /// True for ongoing / foreground-service notifications that the user cannot
     /// dismiss on the phone; mirroring them would be noise.

@@ -11,7 +11,7 @@ import Combine
 protocol DependencyContainerProtocol {
     var adbService: any ADBServiceProtocol { get }
     var adbPairingService: any ADBPairingServiceProtocol { get }
-    var scrcpyService: any ScrcpyServiceProtocol { get }
+
     var emulatorService: any EmulatorServiceProtocol { get }
     var deviceRepository: any DeviceRepositoryProtocol { get }
     var homebrewService: any HomebrewServiceProtocol { get }
@@ -31,7 +31,7 @@ final class DependencyContainer: DependencyContainerProtocol {
     private let adbServiceImpl: ADBService
     private let adbServiceInstance: any ADBServiceProtocol
     private let adbPairingServiceInstance: any ADBPairingServiceProtocol
-    private let scrcpyServiceInstance: any ScrcpyServiceProtocol
+
     private let emulatorServiceInstance: any EmulatorServiceProtocol
     private let deviceRepositoryInstance: any DeviceRepositoryProtocol
     private let homebrewServiceInstance: any HomebrewServiceProtocol
@@ -50,13 +50,11 @@ final class DependencyContainer: DependencyContainerProtocol {
         self.adbServiceImpl = adbService
         self.adbServiceInstance = adbService
         self.adbPairingServiceInstance = ADBPairingService(commandExecutor: commandExecutor, adbService: adbServiceInstance)
-        self.scrcpyServiceInstance = ScrcpyService()
         self.emulatorServiceInstance = EmulatorService()
         self.homebrewServiceInstance = HomebrewService()
 
         self.deviceRepositoryInstance = DeviceRepository(
             adbService: adbServiceInstance,
-            scrcpyService: scrcpyServiceInstance,
             emulatorService: emulatorServiceInstance
         )
         self.menuViewModelInstance = MenuViewModel(
@@ -70,7 +68,6 @@ final class DependencyContainer: DependencyContainerProtocol {
         )
         self.onboardingViewModelInstance = OnboardingViewModel(
             adbService: adbServiceInstance,
-            scrcpyService: scrcpyServiceInstance,
             homebrewService: homebrewServiceInstance
         )
     }
@@ -80,7 +77,6 @@ final class DependencyContainer: DependencyContainerProtocol {
     /// Concrete ADB service for feature controllers (connection, clipboard, notifications).
     var adb: ADBService { adbServiceImpl }
     var adbPairingService: any ADBPairingServiceProtocol { adbPairingServiceInstance }
-    var scrcpyService: any ScrcpyServiceProtocol { scrcpyServiceInstance }
     var emulatorService: any EmulatorServiceProtocol { emulatorServiceInstance }
     var deviceRepository: any DeviceRepositoryProtocol { deviceRepositoryInstance }
     var homebrewService: any HomebrewServiceProtocol { homebrewServiceInstance }

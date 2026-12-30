@@ -122,8 +122,10 @@ enum NotificationGroupingLogic {
         var hiddenOrder: [String] = []
         var visibleItems: [String: [NotificationDisplayItem]] = [:]
         var hiddenItems: [String: [NotificationDisplayItem]] = [:]
+        var seenKeys: Set<String> = []
 
         for record in records {
+            guard seenKeys.insert(record.key).inserted else { continue }
             let item = displayItem(from: record)
             if isHidden(record, hideSensitive: hideSensitive) {
                 if hiddenItems[record.packageName] == nil {

@@ -30,14 +30,6 @@ struct DeviceDashboardStorageView: View {
                 StorageOverviewCard(
                     deviceID: device.id,
                     deviceName: device.name,
-                    onOpen: { scope in
-                        FinderMirrorService.shared.open(
-                            deviceID: device.id, scope: scope)
-                    },
-                    onMount: { scope in
-                        FinderMirrorService.shared.refresh(
-                            deviceID: device.id, scope: scope)
-                    },
                     onAnalytics: {
                         withAnimation(.easeOut(duration: 0.18)) {
                             showAnalytics.toggle()
@@ -63,7 +55,7 @@ struct DeviceDashboardStorageView: View {
 
             HubNote(
                 text:
-                    "Storage is read over ADB. Finder mirrors are written under Application Support on this Mac and are never uploaded.",
+                    "Finder mirrors are local copies. Use Send to Android to copy selected files to the phone’s Download folder.",
                 icon: "lock")
         }
         .onAppear {

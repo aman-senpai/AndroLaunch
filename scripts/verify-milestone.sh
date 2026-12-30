@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # One-command verification for the feature milestone:
-#   macOS Debug build → shared logic tests → Android companion → Hub snapshots
+#   Android companion → macOS Debug build → shared logic tests → Hub snapshots
 #   → MCP stdio smoke test.
 #
 # Usage: scripts/verify-milestone.sh
@@ -17,10 +17,6 @@ DERIVED_DATA_PATH="$DERIVED" "$ROOT/scripts/build-macos.sh" Debug
 
 echo "== shared logic tests =="
 "$ROOT/scripts/test-macos-logic.sh"
-
-echo "== Android companion =="
-( cd "$ROOT/android" && ./build.sh )
-cp "$ROOT/android/AndroLaunchCompanion.apk" "$ROOT/macos/AndroLaunch/AndroLaunchCompanion.apk"
 
 echo "== Hub + platform snapshots =="
 DERIVED_DATA_PATH="$DERIVED" "$ROOT/scripts/render-hub-snapshots.sh" "$OUT"
@@ -42,21 +38,7 @@ kill "$APP_PID" 2>/dev/null || true
 wait "$APP_PID" 2>/dev/null || true
 
 echo "== MCP stdio smoke =="
-printf '%s\n%s\n%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verify","version":"1"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | "$APP" --mcp-server > /tmp/androlaunch-verify-mcp.out 2>/tmp/androlaunch-verify-mcp.err
-python3 - <<'PY'
-import json
-lines = [line for line in open('/tmp/androlaunch-verify-mcp.out') if line.strip()]
-assert len(lines) == 2, f"expected 2 MCP responses, got {len(lines)}"
-first = json.loads(lines[0])
-second = json.loads(lines[1])
-assert first["result"]["protocolVersion"] == "2025-06-18", first
-assert len(second["result"]["tools"]) == 15, len(second["result"]["tools"])
-print("MCP: 15 tools, initialize ok")
-PY
+"$ROOT/scripts/test-mcp.sh" "$APP"
 
 echo
 echo "All milestone checks passed."

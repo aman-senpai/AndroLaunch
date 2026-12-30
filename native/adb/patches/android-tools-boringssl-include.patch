@@ -1,0 +1,12 @@
+--- a/vendor/CMakeLists.txt
++++ b/vendor/CMakeLists.txt
+@@ -112,6 +112,9 @@
+ include_directories(${PROTOBUF_INCLUDE_DIRS})
+ include_directories(${CMAKE_CURRENT_BINARY_DIR})
+ 
++# Homebrew's protobuf/abseil include path must not shadow BoringSSL.
++include_directories(BEFORE "${CMAKE_CURRENT_SOURCE_DIR}/boringssl/include")
++
+ include(CMakeLists.libbase.txt)
+ include(CMakeLists.adb.txt)
+ include(CMakeLists.sparse.txt)

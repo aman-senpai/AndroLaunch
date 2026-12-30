@@ -13,6 +13,7 @@
 
 import AppKit
 import Combine
+import Darwin
 import Foundation
 
 // MARK: - Errors
@@ -33,22 +34,17 @@ final class FinderMirrorService: ObservableObject {
     @Published private(set) var progressText: String?
     @Published private(set) var lastLocation: FinderMirrorLocation?
 
-    private let adbPathProvider: () -> String?
     private let homeDirectory: String
     private let applicationSupportOverride: String?
 
     private let queue = DispatchQueue(label: "com.senpai.AndroLaunch.finder-mirror", qos: .utility)
     private let stateLock = NSLock()
-    private var activeProcess: Process?
     private var activeToken = UUID()
-    private var lastRefreshDates: [String: Date] = [:]
 
     init(
-        adbPath: @escaping () -> String? = { DependencyContainer.shared.adb.adbPath },
         homeDirectory: String = NSHomeDirectory(),
         applicationSupportDirectory: String? = nil
     ) {
-        self.adbPathProvider = adbPath
         self.homeDirectory = homeDirectory
         self.applicationSupportOverride = applicationSupportDirectory
     }
@@ -56,15 +52,19 @@ final class FinderMirrorService: ObservableObject {
     // MARK: - Public API
 
     /// Materializes a scope and reveals the scope folder in Finder.
-    func open(deviceID: String, scope: FinderMirrorScope) {
+    func open(
+        deviceID: String, scope: FinderMirrorScope,
+        completion: ((Result<FinderMirrorLocation, Error>) -> Void)? = nil
+    ) {
         let deviceName = deviceName(for: deviceID)
         let location = FinderMirrorLogic.location(
             deviceName: deviceName, deviceID: deviceID, scope: scope,
             homeDirectory: homeDirectory,
             applicationSupportDirectory: applicationSupportOverride)
 
-        if canReuseMirror(deviceID: deviceID, scope: scope, location: location) {
+        if canReuseMirror(location) {
             reveal(location, select: false)
+            completion?(.success(location))
             return
         }
 
@@ -76,10 +76,11 @@ final class FinderMirrorService: ObservableObject {
             case .failure:
                 break  // `lastError` is already published.
             }
+            completion?(result)
         }
     }
 
-    /// Materializes a scope and selects it in Finder (the "Mount" action).
+    /// Materializes a scope and selects it in Finder.
     func mount(deviceID: String, scope: FinderMirrorScope) {
         let deviceName = deviceName(for: deviceID)
         let location = FinderMirrorLogic.location(
@@ -87,7 +88,7 @@ final class FinderMirrorService: ObservableObject {
             homeDirectory: homeDirectory,
             applicationSupportDirectory: applicationSupportOverride)
 
-        if canReuseMirror(deviceID: deviceID, scope: scope, location: location) {
+        if canReuseMirror(location) {
             reveal(location, select: true)
             return
         }
@@ -109,12 +110,10 @@ final class FinderMirrorService: ObservableObject {
         scope: FinderMirrorScope,
         completion: ((Result<FinderMirrorLocation, Error>) -> Void)? = nil
     ) {
-        guard let adbPath = adbPathProvider(), !adbPath.isEmpty else {
-            lastError = "ADB is not available. Install Android Platform Tools first."
-            completion?(.failure(FinderMirrorError(message: lastError ?? "ADB unavailable.")))
+        guard !isRefreshing else {
+            completion?(.failure(FinderMirrorError(message: "A Finder refresh is already running.")))
             return
         }
-
         let deviceName = deviceName(for: deviceID)
         let location = FinderMirrorLogic.location(
             deviceName: deviceName, deviceID: deviceID, scope: scope,
@@ -150,7 +149,7 @@ final class FinderMirrorService: ObservableObject {
                 }
 
                 let remotes = try self.remoteFolders(
-                    adbPath: adbPath, deviceID: deviceID, scope: scope, token: token)
+                    deviceID: deviceID, scope: scope, token: token)
                 guard !remotes.isEmpty else {
                     throw FinderMirrorError(
                         message: "No \(scope.title) folders were found on this phone.")
@@ -158,7 +157,7 @@ final class FinderMirrorService: ObservableObject {
 
                 self.publishProgress("Checking \(scope.title) size…")
                 let estimate = try self.estimatedBytes(
-                    adbPath: adbPath, deviceID: deviceID, remotes: remotes, token: token)
+                    deviceID: deviceID, remotes: remotes, token: token)
                 if let estimate,
                     !FinderMirrorLogic.fitsCap(estimatedBytes: estimate)
                 {
@@ -173,7 +172,7 @@ final class FinderMirrorService: ObservableObject {
                 defer { try? FileManager.default.removeItem(atPath: tempDirectory) }
 
                 try self.pull(
-                    adbPath: adbPath, deviceID: deviceID, remotes: remotes,
+                    deviceID: deviceID, remotes: remotes,
                     into: tempDirectory, scope: scope, token: token)
                 try self.install(
                     from: tempDirectory, into: location.scopeDirectory, token: token)
@@ -183,8 +182,6 @@ final class FinderMirrorService: ObservableObject {
                     self.isRefreshing = false
                     self.progressText = nil
                     self.lastLocation = location
-                    self.lastRefreshDates[self.refreshKey(deviceID: deviceID, scope: scope)] =
-                        Date()
                     completion?(.success(location))
                 }
             } catch {
@@ -202,14 +199,11 @@ final class FinderMirrorService: ObservableObject {
     }
 
     /// Cancels an in-flight copy. Partial files are discarded by the caller's
-    /// cleanup path.
+    /// cleanup path; the running bridge operation aborts within 50 ms.
     func cancelRefresh() {
         stateLock.lock()
-        let process = activeProcess
-        activeProcess = nil
         activeToken = UUID()
         stateLock.unlock()
-        process?.terminate()
     }
 
     func clearErrors() {
@@ -228,9 +222,8 @@ final class FinderMirrorService: ObservableObject {
 
     /// The stable Finder-sidebar link for a device, if it has been created.
     func sidebarLink(deviceID: String, deviceName: String? = nil) -> URL? {
-        let folderName = FinderMirrorLogic.sanitizedDeviceFolderName(
-            (deviceName ?? self.deviceName(for: deviceID)) ?? deviceID,
-            fallback: deviceID)
+        let folderName = location(deviceID: deviceID, scope: .userFiles, deviceName: deviceName)
+            .deviceFolderName
         let link = (FinderMirrorLogic.sidebarRoot(homeDirectory: homeDirectory) as NSString)
             .appendingPathComponent(folderName)
         guard FileManager.default.fileExists(atPath: link) else { return nil }
@@ -240,12 +233,13 @@ final class FinderMirrorService: ObservableObject {
     // MARK: - Scope resolution
 
     private func remoteFolders(
-        adbPath: String, deviceID: String, scope: FinderMirrorScope, token: UUID
+        deviceID: String, scope: FinderMirrorScope, token: UUID
     ) throws -> [String] {
         switch scope {
         case .camera:
             let path = "/sdcard/DCIM/Camera"
-            let listing = try shell(adbPath: adbPath, deviceID: deviceID, command: "ls -d \(path) 2>/dev/null")
+            let listing = try shell(
+                deviceID: deviceID, command: "ls -d \(path) 2>/dev/null", token: token)
             guard !listing.isEmpty else {
                 throw FinderMirrorError(
                     message: "This phone has no Camera folder at DCIM/Camera.")
@@ -254,16 +248,14 @@ final class FinderMirrorService: ObservableObject {
 
         case .root:
             return try safeChildFolders(
-                adbPath: adbPath, deviceID: deviceID, base: "/sdcard",
-                minimal: true)
+                deviceID: deviceID, base: "/sdcard", minimal: true, token: token)
 
         case .userFiles:
             return try safeChildFolders(
-                adbPath: adbPath, deviceID: deviceID, base: "/sdcard",
-                minimal: false)
+                deviceID: deviceID, base: "/sdcard", minimal: false, token: token)
 
         case .sdCard:
-            let dfOutput = try shell(adbPath: adbPath, deviceID: deviceID, command: "df -k")
+            let dfOutput = try shell(deviceID: deviceID, command: "df -k", token: token)
             let mounts = StorageAnalyticsParsers.parseAllDFMounts(dfOutput)
             let removable = StorageAnalyticsParsers.removableMounts(from: mounts)
             guard let volume = removable.first else {
@@ -271,17 +263,16 @@ final class FinderMirrorService: ObservableObject {
                     message: "No SD card is mounted on this phone.")
             }
             return try safeChildFolders(
-                adbPath: adbPath, deviceID: deviceID, base: volume.mountPath,
-                minimal: false)
+                deviceID: deviceID, base: volume.mountPath, minimal: false, token: token)
         }
     }
 
     /// Lists a storage root and keeps only safe, user-facing folder names.
     private func safeChildFolders(
-        adbPath: String, deviceID: String, base: String, minimal: Bool
+        deviceID: String, base: String, minimal: Bool, token: UUID
     ) throws -> [String] {
         let listing = try shell(
-            adbPath: adbPath, deviceID: deviceID, command: "ls -1 \(shellQuoted(base)) 2>/dev/null")
+            deviceID: deviceID, command: "ls -1 \(shellQuoted(base)) 2>/dev/null", token: token)
         let entries = listing
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -302,14 +293,14 @@ final class FinderMirrorService: ObservableObject {
     // MARK: - Size estimate
 
     private func estimatedBytes(
-        adbPath: String, deviceID: String, remotes: [String], token: UUID
+        deviceID: String, remotes: [String], token: UUID
     ) throws -> Int64? {
         var total: Int64 = 0
         var found = false
         for remote in remotes {
             let output = try shell(
-                adbPath: adbPath, deviceID: deviceID,
-                command: "du -sk \(shellQuoted(remote)) 2>/dev/null")
+                deviceID: deviceID,
+                command: "du -sk \(shellQuoted(remote)) 2>/dev/null", token: token)
             if let bytes = FinderMirrorLogic.estimatedBytes(fromDU: output) {
                 total += bytes
                 found = true
@@ -321,86 +312,44 @@ final class FinderMirrorService: ObservableObject {
     // MARK: - Pull
 
     private func pull(
-        adbPath: String, deviceID: String, remotes: [String],
+        deviceID: String, remotes: [String],
         into tempDirectory: String, scope: FinderMirrorScope, token: UUID
     ) throws {
         let deadline = Date().addingTimeInterval(FinderMirrorLimits.maxDuration)
         for (index, remote) in remotes.enumerated() {
             try self.checkToken(token)
-            if Date() > deadline {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
                 throw FinderMirrorError(
                     message: "Copying \(scope.title) took too long and was cancelled. Partial files were discarded.")
             }
             publishProgress(
                 "Copying \(scope.title) — \(index + 1) of \(remotes.count)…")
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: adbPath)
-            process.arguments = ["-s", deviceID, "pull", "-a", remote, tempDirectory]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            stateLock.lock()
-            activeProcess = process
-            stateLock.unlock()
-            defer {
-                stateLock.lock()
-                if activeProcess === process { activeProcess = nil }
-                stateLock.unlock()
-            }
-
-            var buffer = Data()
-            let bufferLock = NSLock()
-            let handle = pipe.fileHandleForReading
-            handle.readabilityHandler = { fileHandle in
-                let chunk = fileHandle.availableData
-                bufferLock.lock()
-                defer { bufferLock.unlock() }
-                guard !chunk.isEmpty else {
-                    fileHandle.readabilityHandler = nil
-                    return
-                }
-                buffer.append(chunk)
-                if let text = String(data: chunk, encoding: .utf8),
-                    let percent = FinderMirrorLogic.pullProgressPercent(from: text)
-                {
-                    DispatchQueue.main.async {
-                        self.progressText = "Copying \(scope.title) — \(percent)%"
-                    }
-                }
-            }
-
             do {
-                try process.run()
-            } catch {
-                handle.readabilityHandler = nil
+                try AdbBridge.shared.pullSynchronously(
+                    serial: deviceID, remote: remote, local: tempDirectory,
+                    timeout: remaining,
+                    progress: { [weak self] completed, total in
+                        guard let self, total > 0 else { return }
+                        let fraction = FinderMirrorLogic.progressFraction(
+                            completedBytes: completed, totalBytes: total)
+                        let percent = Int((fraction * 100).rounded())
+                        DispatchQueue.main.async {
+                            self.progressText = "Copying \(scope.title) — \(percent)%"
+                        }
+                    },
+                    shouldCancel: { [weak self] in self?.isCancelled(token) ?? true })
+            } catch let error as AdbBridge.BridgeError {
+                if case .cancelled = error {
+                    throw FinderMirrorError(
+                        message: "The Finder mirror refresh was cancelled.")
+                }
+                if case .timedOut = error {
+                    throw FinderMirrorError(
+                        message: "Copying \(scope.title) took too long and was cancelled. Partial files were discarded.")
+                }
                 throw FinderMirrorError(
-                    message: "Could not start adb pull: \(error.localizedDescription)")
-            }
-
-            while process.isRunning, Date() < deadline {
-                try self.checkToken(token)
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-            if process.isRunning {
-                process.terminate()
-                Thread.sleep(forTimeInterval: 0.2)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                throw FinderMirrorError(
-                    message: "Copying \(scope.title) took too long and was cancelled. Partial files were discarded.")
-            }
-            process.waitUntilExit()
-            Thread.sleep(forTimeInterval: 0.05)
-            handle.readabilityHandler = nil
-            bufferLock.lock()
-            buffer.append(handle.availableData)
-            let output = String(data: buffer, encoding: .utf8) ?? ""
-            bufferLock.unlock()
-            guard process.terminationStatus == 0 else {
-                let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw FinderMirrorError(
-                    message: detail.isEmpty
-                        ? "adb pull failed while copying \(scope.title)."
-                        : detail)
+                    message: "adb pull failed while copying \(scope.title).")
             }
         }
     }
@@ -411,35 +360,14 @@ final class FinderMirrorService: ObservableObject {
         throws
     {
         try checkToken(token)
-        let fileManager = FileManager.default
-        guard
-            let entries = try? fileManager.contentsOfDirectory(atPath: tempDirectory),
-            !entries.isEmpty
-        else {
+        guard !(try FileManager.default.contentsOfDirectory(atPath: tempDirectory)).isEmpty else {
             throw FinderMirrorError(message: "The phone returned no files to mirror.")
         }
 
-        // Clear the old copy. Removing each entry never follows a symlink inside
-        // the copy (FileManager removes the link itself).
-        if let existing = try? fileManager.contentsOfDirectory(atPath: scopeDirectory) {
-            for entry in existing {
-                let path = (scopeDirectory as NSString).appendingPathComponent(entry)
-                try? fileManager.removeItem(atPath: path)
-            }
-        }
-
-        for entry in entries {
-            try checkToken(token)
-            let source = (tempDirectory as NSString).appendingPathComponent(entry)
-            let destination = (scopeDirectory as NSString).appendingPathComponent(entry)
-            // Refuse path traversal from a hostile file name in the pull output.
-            guard FinderMirrorLogic.isContained(destination, within: scopeDirectory) else {
-                continue
-            }
-            if fileManager.fileExists(atPath: destination) {
-                try? fileManager.removeItem(atPath: destination)
-            }
-            try fileManager.moveItem(atPath: source, toPath: destination)
+        // Both folders are on the same volume. Swap only after the entire pull
+        // succeeds so Finder never sees a partially replaced copy.
+        guard renamex_np(tempDirectory, scopeDirectory, UInt32(RENAME_SWAP)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 
@@ -528,28 +456,30 @@ final class FinderMirrorService: ObservableObject {
 
     // MARK: - Helpers
 
-    private func refreshKey(deviceID: String, scope: FinderMirrorScope) -> String {
-        "\(deviceID)|\(scope.rawValue)"
-    }
-
-    private func canReuseMirror(
-        deviceID: String, scope: FinderMirrorScope, location: FinderMirrorLocation
-    ) -> Bool {
-        let fileManager = FileManager.default
-        guard
-            let date = lastRefreshDates[refreshKey(deviceID: deviceID, scope: scope)],
-            Date().timeIntervalSince(date) < FinderMirrorLimits.refreshInterval,
-            let entries = try? fileManager.contentsOfDirectory(atPath: location.scopeDirectory),
-            !entries.isEmpty
+    private func canReuseMirror(_ location: FinderMirrorLocation) -> Bool {
+        let url = location.fileURL
+        guard let attributes = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+            attributes.isDirectory == true,
+            attributes.isSymbolicLink != true,
+            FinderMirrorLogic.isContained(
+                url.resolvingSymlinksInPath().path,
+                within: FinderMirrorLogic.mirrorLibraryRoot(
+                    homeDirectory: homeDirectory,
+                    applicationSupportDirectory: applicationSupportOverride)),
+            let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path)
         else { return false }
-        return true
+        return !entries.isEmpty
     }
 
-    private func checkToken(_ token: UUID) throws {
+    private func isCancelled(_ token: UUID) -> Bool {
         stateLock.lock()
         let cancelled = activeToken != token
         stateLock.unlock()
-        if cancelled {
+        return cancelled
+    }
+
+    private func checkToken(_ token: UUID) throws {
+        if isCancelled(token) {
             throw FinderMirrorError(message: "The Finder mirror refresh was cancelled.")
         }
     }
@@ -568,69 +498,32 @@ final class FinderMirrorService: ObservableObject {
         }
     }
 
-    // MARK: - Bounded adb helpers
+    // MARK: - Bounded bridge shell
 
-    private func shell(adbPath: String, deviceID: String, command: String) throws -> String {
-        let result = try run(
-            adbPath: adbPath,
-            arguments: ["-s", deviceID, "shell", command],
-            timeout: 12)
-        guard result.status == 0 else {
-            throw FinderMirrorError(
-                message: "The phone did not answer the storage request.")
-        }
-        return result.output
-    }
-
-    private func run(
-        adbPath: String, arguments: [String], timeout: TimeInterval
-    ) throws -> (status: Int32, output: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: adbPath)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        var buffer = Data()
-        let bufferLock = NSLock()
-        let handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { fileHandle in
-            let chunk = fileHandle.availableData
-            bufferLock.lock()
-            defer { bufferLock.unlock() }
-            if chunk.isEmpty {
-                fileHandle.readabilityHandler = nil
-            } else {
-                buffer.append(chunk)
+    /// Runs one device shell command through the in-process adb bridge,
+    /// aborting it when the refresh is cancelled or the 12-second bound expires.
+    private func shell(deviceID: String, command: String, token: UUID) throws -> String {
+        do {
+            let result = try AdbBridge.shared.shellOutputSynchronously(
+                serial: deviceID, command: command, timeout: 12,
+                shouldCancel: { [weak self] in self?.isCancelled(token) ?? true })
+            guard result.status == 0 else {
+                throw FinderMirrorError(
+                    message: "The phone did not answer the storage request.")
+            }
+            return result.stdoutText
+        } catch let error as AdbBridge.BridgeError {
+            switch error {
+            case .cancelled:
+                throw FinderMirrorError(message: "The Finder mirror refresh was cancelled.")
+            case .timedOut:
+                throw FinderMirrorError(
+                    message: "The phone did not answer the storage request.")
+            default:
+                throw FinderMirrorError(
+                    message: "The phone did not answer the storage request.")
             }
         }
-
-        do {
-            try process.run()
-        } catch {
-            handle.readabilityHandler = nil
-            throw FinderMirrorError(
-                message: "Could not run adb: \(error.localizedDescription)")
-        }
-
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        if process.isRunning {
-            process.terminate()
-            Thread.sleep(forTimeInterval: 0.2)
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
-        process.waitUntilExit()
-        Thread.sleep(forTimeInterval: 0.05)
-        handle.readabilityHandler = nil
-        bufferLock.lock()
-        buffer.append(handle.availableData)
-        let output = String(data: buffer, encoding: .utf8) ?? ""
-        bufferLock.unlock()
-        return (process.terminationStatus, output)
     }
 
     private func shellQuoted(_ path: String) -> String {

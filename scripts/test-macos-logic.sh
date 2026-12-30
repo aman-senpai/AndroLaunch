@@ -8,7 +8,14 @@ SRC="$ROOT/macos/AndroLaunch"
 OUT="${TMPDIR:-/tmp}/androlaunch-core-logic-tests"
 
 swiftc -O \
+  -module-cache-path "$ROOT/.build-cache/clang-cache" \
+  -Xcc -fmodules-cache-path="$ROOT/.build-cache/clang-cache" \
+  -import-objc-header "$ROOT/native/adb/include/andro_adb.h" \
+  -L "$ROOT/.build-cache/native/build/adb/vendor" -landro_adb \
+  -Xlinker -rpath -Xlinker "$ROOT/.build-cache/native/build/adb/vendor" \
+  "$SRC/Core/Native/AdbBridge.swift" \
   "$SRC/Core/Constants/AppConstants.swift" \
+  "$SRC/Core/Services/BundledTools.swift" \
   "$SRC/Domain/Models/AndroidDevice.swift" \
   "$SRC/Domain/Models/AndroidDevice+Identity.swift" \
   "$SRC/Domain/Models/DeviceEndpoint.swift" \
@@ -44,6 +51,7 @@ swiftc -O \
   "$ROOT/macos/Tests/CoreLogicTests/main.swift" \
   "$ROOT/macos/Tests/CoreLogicTests/NotificationParserTests.swift" \
   "$ROOT/macos/Tests/CoreLogicTests/SDKToolsDetectionTests.swift" \
+  "$ROOT/macos/Tests/CoreLogicTests/BundledToolsTests.swift" \
   "$ROOT/macos/Tests/CoreLogicTests/PhoneLogicTests.swift" \
   "$ROOT/macos/Tests/CoreLogicTests/ConnectionLogicTests.swift" \
   "$ROOT/macos/Tests/CoreLogicTests/AppsLogicTests.swift" \

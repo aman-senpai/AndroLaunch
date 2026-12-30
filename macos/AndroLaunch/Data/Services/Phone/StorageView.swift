@@ -265,13 +265,13 @@ struct StorageView: View {
                             .foregroundStyle(HubColor.textSecondary)
                             HStack(spacing: 8) {
                                 HubActionButton(
-                                    title: "Open", icon: "folder", style: .secondary
+                                    title: "Open in Finder", icon: "folder", style: .secondary
                                 ) {
                                     FinderMirrorService.shared.open(
                                         deviceID: deviceID, scope: .sdCard)
                                 }
                                 HubActionButton(
-                                    title: "Mount", icon: "arrow.up.to.line", style: .quiet
+                                    title: "Reveal Folder", icon: "arrow.up.to.line", style: .quiet
                                 ) {
                                     FinderMirrorService.shared.mount(
                                         deviceID: deviceID, scope: .sdCard)

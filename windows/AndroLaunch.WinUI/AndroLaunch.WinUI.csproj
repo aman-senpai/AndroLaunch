@@ -18,16 +18,30 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Assets\app_icon.ico</ApplicationIcon>
     <AppxMSBuildToolsPath Condition="Exists('$(MSBuildProjectDirectory)\..\.tools\AppxPackage\Microsoft.AppxPackage.Targets')">$(MSBuildProjectDirectory)\..\.tools\AppxPackage\</AppxMSBuildToolsPath>
-    <Version>0.4.0</Version>
-    <FileVersion>0.4.0.0</FileVersion>
-    <AssemblyVersion>0.4.0.0</AssemblyVersion>
+    <Version>0.5.0</Version>
+    <FileVersion>0.5.0.0</FileVersion>
+    <AssemblyVersion>0.5.0.0</AssemblyVersion>
     <Product>AndroLaunch</Product>
     <AssemblyTitle>AndroLaunch</AssemblyTitle>
     <Description>Android device management for Windows, built with WinUI 3</Description>
     <Company>AndroLaunch</Company>
     <Copyright>GNU Affero General Public License v3.0</Copyright>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- Source-built native artifacts (andro_mirror.dll, andro_adb.dll,
+         AdbWinApi*.dll, scrcpy-server). The runtime host reports a missing
+         prerequisite when this folder is absent; it never falls back to an
+         adb/scrcpy executable. Override with
+         msbuild /p:AndroLaunchNativeDir=<dir>. -->
+    <AndroLaunchNativeDir Condition="'$(AndroLaunchNativeDir)' == ''">$(MSBuildProjectDirectory)\..\native\win-x64</AndroLaunchNativeDir>
   </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(AndroLaunchNativeDir)')">
+    <Content Include="$(AndroLaunchNativeDir)\**\*">
+      <Link>native\win-x64\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Include="..\Core\AdbHelper.cs" Link="Core\AdbHelper.cs" />
@@ -61,5 +75,12 @@
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       </ResolvedFileToPublish>
     </ItemGroup>
+  </Target>
+  <Target Name="VerifyNativePublish" AfterTargets="Publish">
+    <ItemGroup>
+      <RequiredNative Include="andro_mirror.dll;andro_adb.dll;AdbWinApi.dll;AdbWinUsbApi.dll;scrcpy-server" />
+    </ItemGroup>
+    <Error Condition="!Exists('$(PublishDir)native\\win-x64\\%(RequiredNative.Identity)')"
+           Text="Missing published native dependency %(RequiredNative.Identity). Run the MSYS2 build and verification scripts." />
   </Target>
 </Project>

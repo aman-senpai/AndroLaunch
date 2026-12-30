@@ -5,9 +5,9 @@
 //  Value types for the phone-camera surface (Data/Services/Camera).
 //
 //  Deliberately Foundation-only: the camera card is a pure function of this state,
-//  so it can be rendered and tested without launching scrcpy, ADB or AppKit
-//  services. `CameraController` owns the real work; this file owns the copy,
-//  bounds and honest status rules.
+//  so it can be rendered and tested without launching the native mirror engine,
+//  ADB or AppKit services. `CameraController` owns the real work; this file owns
+//  the copy, bounds and honest status rules.
 //
 
 import Foundation
@@ -41,7 +41,7 @@ enum CameraLens: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Value scrcpy expects for `--camera-facing`.
+    /// Value the native mirror engine expects for camera facing.
     var scrcpyValue: String { rawValue }
 
     /// The torch lives on the rear camera on every phone this app supports.
@@ -67,7 +67,7 @@ enum CameraAspect: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Value scrcpy expects for `--camera-ar`.
+    /// Value the native mirror engine expects for camera aspect ratio.
     var scrcpyValue: String {
         switch self {
         case .sensor: return "sensor"
@@ -93,7 +93,7 @@ enum CameraZoom {
         String(format: "%.1f×", clamp(value))
     }
 
-    /// scrcpy only needs `--camera-zoom` when the user actually zoomed.
+    /// The native engine only needs a zoom value when the user actually zoomed.
     static func scrcpyValue(_ value: Double) -> Double? {
         let clamped = clamp(value)
         guard clamped > minimum + 0.01 else { return nil }
@@ -109,10 +109,12 @@ enum CameraZoom {
 
 /// Honest state of the macOS CoreMediaIO camera extension.
 ///
-/// AndroLaunch ships a phone-camera *preview* (scrcpy) in this build. Using the
-/// phone as a system webcam for Zoom/QuickTime requires a separate, signed and
-/// notarised CMIO system extension that cannot be produced unsigned, so the app
-/// must never claim the extension is available unless one is genuinely present.
+/// AndroLaunch ships a phone-camera *preview* in its native mirror window,
+/// launched in-process via `MirrorWindowController` with `videoSource: .camera`.
+/// Using the phone as a system webcam for Zoom/QuickTime requires a separate,
+/// signed and notarised CMIO system extension that cannot be produced unsigned,
+/// so the app must never claim the extension is available unless one is genuinely
+/// present.
 enum CameraExtensionStatus: Equatable {
     case querying
     case installable(String)
@@ -159,9 +161,9 @@ enum CameraExtensionStatus: Equatable {
         case .querying:
             return "Checking for the AndroLaunch camera extension on this Mac."
         case .installable:
-            return "The local-signed camera extension is bundled. Install it, then approve it in System Settings › Login Items & Extensions."
+            return "The local-signed camera extension is bundled. Install it, then approve it in System Settings › Login Items & Extensions. It sends a 720p test pattern; the phone feed stays in the in-app preview until Android frame delivery is wired in."
         case .installed:
-            return "AndroLaunch Camera is active. Apps such as Zoom and QuickTime can select it as a camera."
+            return "AndroLaunch Camera is active. Apps such as Zoom and QuickTime can select it. It currently sends a 720p test pattern; use the in-app preview for the phone feed."
         case .unavailable:
             return "No camera extension is bundled in this build. Use scripts/install-local-camera-extension.sh for a local-signed test build."
         }
@@ -199,9 +201,9 @@ enum CameraExtensionProbe {
         return nil
     }
 
-    /// A `.systemextension` bundled inside the app (none in this build). This is
-    /// what a future signed build would ship; callers must still verify signing
-    /// before claiming it is active.
+    /// A `.systemextension` bundled inside the app (the locally-signed test
+    /// build). This is what a future signed build would ship; callers must
+    /// still verify signing before claiming it is active.
     static func bundledCameraExtensionName(in directories: [URL?]) -> String? {
         let fileManager = FileManager.default
         for directory in directories.compactMap({ $0 }) {
@@ -224,23 +226,24 @@ enum CameraExtensionProbe {
 // MARK: - Preview state
 
 /// Everything the camera card needs to draw itself. The controller fills this in;
-/// the view never reaches into ADB, scrcpy or HubStore.
+/// the view never reaches into ADB, the native mirror engine or HubStore.
 struct CameraPreviewState: Equatable {
     var deviceID: String?
     var deviceName: String?
     var isDeviceConnected: Bool = false
-    var isScrcpyAvailable: Bool = false
+    var isNativeAvailable: Bool = false
     var lens: CameraLens = .back
     var aspect: CameraAspect = .wide
     var torchEnabled: Bool = false
     var zoom: Double = CameraZoom.minimum
+    var routeMicrophone = false
     var isPreviewing: Bool = false
     var isStarting: Bool = false
     var needsRestart: Bool = false
     var extensionStatus: CameraExtensionStatus = .querying
     var message: String?
 
-    var canPreview: Bool { isDeviceConnected && isScrcpyAvailable && deviceID != nil }
+    var canPreview: Bool { isDeviceConnected && isNativeAvailable && deviceID != nil }
 
     var primaryActionTitle: String {
         if isPreviewing { return "Stop preview" }
@@ -262,8 +265,8 @@ struct CameraPreviewState: Equatable {
         if !isDeviceConnected {
             return deviceID == nil ? "No device connected" : "Device disconnected"
         }
-        if !isScrcpyAvailable {
-            return "scrcpy is required for camera preview"
+        if !isNativeAvailable {
+            return "Embedded mirror engine unavailable"
         }
         return "Ready to preview"
     }
@@ -304,12 +307,12 @@ struct CameraPreviewState: Equatable {
     }
 
     var note: String {
-        "Preview runs in a separate scrcpy window. Starting or stopping it uses this device's active scrcpy session."
+        "Preview runs in AndroLaunch's native mirror window."
     }
 
     /// Shown when the preview is running with settings that only apply on launch.
     var restartHint: String? {
-        needsRestart ? "Restart the preview to apply the new torch, zoom or aspect." : nil
+        needsRestart ? "Restart the preview to apply your camera and microphone settings." : nil
     }
 }
 
@@ -325,6 +328,7 @@ struct CameraSettingsActions {
     var setAspect: (CameraAspect) -> Void = { _ in }
     var setTorch: (Bool) -> Void = { _ in }
     var setZoom: (Double) -> Void = { _ in }
+    var setRouteMicrophone: (Bool) -> Void = { _ in }
     var refreshExtensionStatus: () -> Void = {}
     var openExtensionSettings: () -> Void = {}
     var installExtension: () -> Void = {}

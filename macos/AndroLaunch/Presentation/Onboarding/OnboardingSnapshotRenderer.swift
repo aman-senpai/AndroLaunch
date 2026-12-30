@@ -27,12 +27,15 @@
                 WelcomePage(onConnect: {}, onOpenApp: {}),
                 size: size, name: "onboarding-welcome.png", in: directory)
 
+            // Render the state a released build actually shows: both runtime
+            // components are in-process libraries, not external executables.
+            let embedded = AdbBridge.isLinked
             render(
                 DependencyCheckPage(
-                    adbStatus: .found(path: "/opt/homebrew/bin/adb"),
-                    scrcpyStatus: .notFound,
-                    homebrewAvailable: true,
-                    canProceed: false,
+                    adbStatus: embedded ? .found(path: AppConstants.embeddedADBLabel) : .notFound,
+                    scrcpyStatus: embedded ? .found(path: AppConstants.embeddedMirrorEngineLabel) : .notFound,
+                    homebrewAvailable: false,
+                    canProceed: embedded,
                     actions: OnboardingDependencyActions()),
                 size: size, name: "onboarding-dependencies.png", in: directory)
 
@@ -45,7 +48,7 @@
                             isSuccess: true),
                         OnboardingSummaryItem(
                             icon: "checkmark.circle.fill",
-                            text: "scrcpy is ready for screen mirroring",
+                            text: "Embedded mirror engine is ready for screen mirroring",
                             isSuccess: true),
                     ],
                     adbReady: true,

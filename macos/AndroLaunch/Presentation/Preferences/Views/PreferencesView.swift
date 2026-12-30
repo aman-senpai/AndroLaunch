@@ -19,6 +19,32 @@ struct PreferencesView: View {
         let name: String
         let path: String
         let found: Bool
+        var isBundled: Bool = false
+        var isEmbedded: Bool = false
+        var bundledVersion: String? = nil
+
+        /// Primary row text. Bundled tools are described as part of the app
+        /// instead of exposing the path inside `AndroLaunch.app`.
+        var title: String {
+            if isEmbedded {
+                return "Embedded adb (in-process)"
+            }
+            if isBundled {
+                if let bundledVersion {
+                    return "Included with AndroLaunch (\(name) \(bundledVersion))"
+                }
+                return "Included with AndroLaunch (\(name))"
+            }
+            return "\(name): \(found ? "Available" : "Not found")"
+        }
+
+        /// Secondary diagnostic line; the full path stays in the row tooltip.
+        var detail: String {
+            if isEmbedded {
+                return "Runs inside AndroLaunch; no adb executable or server process"
+            }
+            return isBundled ? "\(name) is bundled inside AndroLaunch" : path
+        }
     }
 
     var body: some View {
@@ -138,14 +164,15 @@ struct PreferencesView: View {
 
             ForEach(toolStatuses) { tool in
                 VStack(alignment: .leading, spacing: 3) {
-                    Label("\(tool.name): \(tool.found ? "Available" : "Not found")",
+                    Label(tool.title,
                           systemImage: tool.found ? "checkmark.circle" : "exclamationmark.triangle")
-                    Text(tool.path)
+                    Text(tool.detail)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .help(tool.path)
             }
 
             HStack {
@@ -179,6 +206,8 @@ struct PreferencesView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
 
+            // Device communication and mirroring run through linked libraries.
+
             let statuses: [ToolStatus] = [
                 ToolStatus(
                     name: "sdkmanager",
@@ -194,11 +223,9 @@ struct PreferencesView: View {
                 ),
                 ToolStatus(
                     name: "adb",
-                    path: viewModel.adbPath ?? "Auto-detected from PATH",
-                    found: viewModel.adbPath != nil
-                        || fm.isExecutableFile(atPath: "/usr/local/bin/adb")
-                        || fm.isExecutableFile(atPath: "/opt/homebrew/bin/adb")
-                ),
+                    path: AppConstants.embeddedADBLabel,
+                    found: viewModel.isUsingEmbeddedADB,
+                    isEmbedded: viewModel.isUsingEmbeddedADB)
             ]
 
             DispatchQueue.main.async {

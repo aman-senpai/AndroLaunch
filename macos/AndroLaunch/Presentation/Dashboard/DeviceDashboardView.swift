@@ -145,7 +145,34 @@ struct DeviceDashboardView: View {
                 Rectangle()
                     .fill(HubColor.stroke)
                     .frame(height: 1)
+                // Pinned Quit footer for the Settings tab: `safeAreaInset`
+                // on `content` places it below/outside the outer
+                // `ScrollView`, so it stays at the viewport bottom and
+                // scroll content ends above it. Exactly one owner: the
+                // embedded Settings surface renders no footer of its own.
                 content
+                    .safeAreaInset(edge: .bottom) {
+                        if tab == .settings {
+                            SettingsQuitFooter(isPreview: isPreview || snapshotMode)
+                                .padding(.horizontal, 14)
+                                .padding(.top, 10)
+                                .padding(.bottom, 12)
+                                // macOS has no safe area: this inset overlays
+                                // the scroll view's bottom edge instead of
+                                // insetting it, so it needs an opaque backing
+                                // — otherwise scrolled content (e.g. the
+                                // Frame Mode footnote) shows through the
+                                // translucent red capsule. `contentBody`
+                                // reserves this height as scroll padding so
+                                // content ends above the footer.
+                                .background(HubColor.background)
+                                .overlay(alignment: .top) {
+                                    Rectangle()
+                                        .fill(HubColor.stroke)
+                                        .frame(height: 1)
+                                }
+                        }
+                    }
                 if snapshotMode && isPanelMode {
                     Spacer(minLength: 0)
                 }
@@ -524,7 +551,10 @@ struct DeviceDashboardView: View {
                 contentBody
                     .frame(
                         width: MenuBarPanelGeometry.panelWidth,
-                        height: MenuBarPanelGeometry.panelContentHeight,
+                        // Reserve room for the pinned bottom inset (Quit
+                        // footer on Settings) so the fixed panel still fits.
+                        height: MenuBarPanelGeometry.panelContentHeight
+                            - (tab == .settings ? 58 : 0),
                         alignment: .top)
                     .clipped()
             } else {
@@ -563,7 +593,10 @@ struct DeviceDashboardView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
-        .padding(.bottom, 18)
+        // Reserve the pinned Quit footer's frame (~56pt) inside the scroll
+        // content: on macOS `safeAreaInset` overlays rather than insets the
+        // ScrollView, so without this the last row would scroll beneath it.
+        .padding(.bottom, tab == .settings ? 74 : 18)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

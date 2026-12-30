@@ -1,0 +1,189 @@
+Async session pump: make the fork's blocking event waits suspendable.
+
+- app/src/util/sdl.{c,h}: sc_sdl_set_engine_hooks()/sc_sdl_wait_event()/
+  sc_sdl_notify_connected(). With no hooks installed (stock CLI) they are
+  exactly SDL_WaitEvent() and a no-op. The AndroLaunch engine installs a hook
+  that runs scrcpy's blocking event loop inside a coroutine on the host main
+  thread: at each wait the coroutine suspends to andro_mirror_pump(), which
+  performs SDL_WaitEventTimeout() on the real main stack (so SDL/Cocoa still
+  see the main thread) and resumes it with the next event. This is what makes
+  andro_mirror_create()/pump()/stop()/destroy() possible without rewriting the
+  fork's session code.
+- app/src/scrcpy.c: the await-for-server wait and the main event loop use
+  sc_sdl_wait_event(); the fork reports the connected device name via
+  sc_sdl_notify_connected() so the embedder can switch to its streaming state;
+  the static session context is now reset on every run (library embedders may
+  create sessions sequentially in one process) and SDL_Quit is registered with
+  atexit only once.
+- app/src/screen.c: the post-disconnection wait (disconnected-icon screen) uses
+  the same seam so a suspended session can be pumped and stopped there too.
+
+--- a/app/src/util/sdl.h
++++ b/app/src/util/sdl.h
+@@ -4,6 +4,7 @@
+ #include "common.h"
+ 
+ #include <stdint.h>
++#include <SDL3/SDL_events.h>
+ #include <SDL3/SDL_render.h>
+ #include <SDL3/SDL_video.h>
+ 
+@@ -45,7 +46,36 @@
+ void
+ sc_sdl_hide_window(SDL_Window *window);
+ 
++/*
++ * Engine hooks (embedding API).
++ *
++ * The mirror engine runs scrcpy's blocking event loop inside a coroutine on the
++ * host main thread. The seam is the two calls below: sc_sdl_wait_event() lets
++ * the engine suspend the loop at the exact points where scrcpy would block, and
++ * sc_sdl_notify_connected() reports that the device server is connected (so the
++ * embedder can move to the "streaming" state and create host chrome).
++ *
++ * When no hooks are installed (stock scrcpy CLI) the behaviour is unchanged.
++ */
++typedef bool (*sc_sdl_wait_event_fn)(SDL_Event *event, void *userdata);
++typedef void (*sc_sdl_connected_fn)(void *userdata, const char *device_name);
++
++void
++sc_sdl_set_engine_hooks(sc_sdl_wait_event_fn wait_event,
++                        sc_sdl_connected_fn connected, void *userdata);
++
++/*
++ * Wait for the next SDL event, like SDL_WaitEvent(), unless an engine hook is
++ * installed (then the engine decides when to return).
++ */
+ bool
++sc_sdl_wait_event(SDL_Event *event);
++
++/* Notify the embedder that the device server is connected. */
++void
++sc_sdl_notify_connected(const char *device_name);
++
++bool
+ sc_sdl_render_clear(SDL_Renderer *renderer);
+ 
+ void
+--- a/app/src/util/sdl.c
++++ b/app/src/util/sdl.c
+@@ -5,6 +5,33 @@
+ 
+ #include "util/log.h"
+ 
++static sc_sdl_wait_event_fn engine_wait_event;
++static sc_sdl_connected_fn engine_connected;
++static void *engine_hooks_userdata;
++
++void
++sc_sdl_set_engine_hooks(sc_sdl_wait_event_fn wait_event,
++                        sc_sdl_connected_fn connected, void *userdata) {
++    engine_wait_event = wait_event;
++    engine_connected = connected;
++    engine_hooks_userdata = userdata;
++}
++
++bool
++sc_sdl_wait_event(SDL_Event *event) {
++    if (engine_wait_event) {
++        return engine_wait_event(event, engine_hooks_userdata);
++    }
++    return SDL_WaitEvent(event);
++}
++
++void
++sc_sdl_notify_connected(const char *device_name) {
++    if (engine_connected) {
++        engine_connected(engine_hooks_userdata, device_name);
++    }
++}
++
+ SDL_Window *
+ sc_sdl_create_window(const char *title, int64_t x, int64_t y, int64_t width,
+                      int64_t height, int64_t flags) {
+--- a/app/src/scrcpy.c
++++ b/app/src/scrcpy.c
+@@ -40,6 +40,7 @@
+ #include "util/acksync.h"
+ #include "util/log.h"
+ #include "util/rand.h"
++#include "util/sdl.h"
+ #include "util/str.h"
+ #include "util/term.h"
+ #include "util/timeout.h"
+@@ -120,7 +121,7 @@
+ static enum scrcpy_exit_code
+ event_loop(struct scrcpy *s, bool has_screen) {
+     SDL_Event event;
+-    while (SDL_WaitEvent(&event)) {
++    while (sc_sdl_wait_event(&event)) {
+         switch (event.type) {
+             case SC_EVENT_DEVICE_DISCONNECTED:
+                 LOGW("Device disconnected");
+@@ -163,7 +164,7 @@
+ static bool
+ await_for_server(bool *connected) {
+     SDL_Event event;
+-    while (SDL_WaitEvent(&event)) {
++    while (sc_sdl_wait_event(&event)) {
+         switch (event.type) {
+             case SDL_EVENT_QUIT:
+                 if (connected) {
+@@ -182,7 +183,7 @@
+         }
+     }
+ 
+-    LOGE("SDL_WaitEvent() error: %s", SDL_GetError());
++    LOGE("SDL event wait failed: %s", SDL_GetError());
+     return false;
+ }
+ 
+@@ -376,10 +377,10 @@
+ enum scrcpy_exit_code
+ scrcpy(struct scrcpy_options *options) {
+     static struct scrcpy scrcpy;
+-#ifndef NDEBUG
+-    // Detect missing initializations
+-    memset(&scrcpy, 42, sizeof(scrcpy));
+-#endif
++    // Reset the session context: the CLI uses it once, but library embedders
++    // (AndroLaunch mirror engine) may create sessions sequentially in one
++    // process.
++    memset(&scrcpy, 0, sizeof(scrcpy));
+     struct scrcpy *s = &scrcpy;
+ 
+     // Minimal SDL initialization
+@@ -388,7 +389,11 @@
+         return SCRCPY_EXIT_FAILURE;
+     }
+ 
+-    atexit(SDL_Quit);
++    static bool sdl_quit_registered;
++    if (!sdl_quit_registered) {
++        atexit(SDL_Quit);
++        sdl_quit_registered = true;
++    }
+ 
+     enum scrcpy_exit_code ret = SCRCPY_EXIT_FAILURE;
+ 
+@@ -571,6 +576,9 @@
+     // It is necessarily initialized here, since the device is connected
+     struct sc_server_info *info = &s->server.info;
+ 
++    // Let an embedder (AndroLaunch) transition to the "streaming" state.
++    sc_sdl_notify_connected(info->device_name);
++
+     const char *window_title =
+         options->window_title ? options->window_title : info->device_name;
+     assert(window_title);
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -1339,7 +1339,7 @@
+     }
+ 
+     SDL_Event event;
+-    while (SDL_WaitEvent(&event)) {
++    while (sc_sdl_wait_event(&event)) {
+         switch (event.type) {
+             case SDL_EVENT_WINDOW_EXPOSED:
+                 sc_screen_render(screen, true);

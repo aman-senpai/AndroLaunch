@@ -9,6 +9,7 @@
 //  Provider mount: that needs a separately signed extension target.
 //
 
+import CryptoKit
 import Foundation
 
 // MARK: - Scopes
@@ -67,8 +68,6 @@ enum FinderMirrorLimits {
     static let maxBytesPerScope: Int64 = 2 * 1024 * 1024 * 1024
     /// Wall-clock cap for one scope refresh.
     static let maxDuration: TimeInterval = 240
-    /// Reuse a mirror refreshed within this window instead of pulling again.
-    static let refreshInterval: TimeInterval = 10 * 60
     static let maxDeviceFolderNameLength = 64
 }
 
@@ -172,8 +171,12 @@ enum FinderMirrorLogic {
         homeDirectory: String = NSHomeDirectory(),
         applicationSupportDirectory: String? = nil
     ) -> FinderMirrorLocation {
-        let folderName = sanitizedDeviceFolderName(
+        let name = sanitizedDeviceFolderName(
             deviceName ?? deviceID, fallback: sanitizedDeviceFolderName(deviceID))
+        // Model names can be identical across multiple connected phones.
+        let suffix = SHA256.hash(data: Data(deviceID.utf8)).prefix(8)
+            .map { String(format: "%02x", $0) }.joined()
+        let folderName = "\(name) - \(suffix)"
         let root = mirrorLibraryRoot(
             homeDirectory: homeDirectory,
             applicationSupportDirectory: applicationSupportDirectory)

@@ -49,12 +49,12 @@ final class HubStore: ObservableObject {
     /// Snapshot/preview mode: never talks to ADB and never starts services.
     let isPreview: Bool
 
-    private let repository: DeviceRepositoryProtocol?
+    private let repository: (any DeviceRepositoryProtocol)?
     private var cancellables = Set<AnyCancellable>()
 
     // MARK: - Init
 
-    init(repository: DeviceRepositoryProtocol = DependencyContainer.shared.deviceRepository) {
+    init(repository: any DeviceRepositoryProtocol = DependencyContainer.shared.deviceRepository) {
         self.repository = repository
         self.isPreview = false
         bind()

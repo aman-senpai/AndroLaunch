@@ -1,0 +1,346 @@
+Embed scrcpy's video into a host-owned native view (AndroLaunch mirror engine).
+
+- app/src/util/sdl.{c,h}: sc_sdl_create_window_embedded() wraps an existing
+  native view (macOS NSView via SDL_PROP_WINDOW_CREATE_COCOA_VIEW_POINTER;
+  Windows HWND / X11 Window branches are compile-guarded for the ports) in an
+  SDL external window. SDL never shows, hides, resizes, moves or destroys the
+  host window, and no window title is applied.
+- app/src/screen.{c,h}: sc_screen_params.native_view and screen->embedded.
+  When embedded, every window geometry/visibility/fullscreen/auto-resize call
+  becomes host-authoritative (no SDL_SetWindowSize/Position/Show/Hide/
+  Fullscreen, no aspect-ratio lock, no resize on frame-size changes), while
+  rendering, viewport computation and the disconnected-icon path stay intact.
+- app/src/options.h + app/src/scrcpy.c: engine option fields
+  (embed_native_view, server_path) are passed through to the screen and to the
+  server params. No CLI parsing and no environment mutation are involved.
+
+
+--- a/app/src/options.h
++++ b/app/src/options.h
+@@ -264,6 +264,21 @@
+ 
+ struct scrcpy_options {
+     const char *serial;
++
++    /*
++     * Host path of scrcpy-server (engine/embedding API). When set, it takes
++     * precedence over SCRCPY_SERVER_PATH and the portable/default locations so
++     * an embedder never depends on process environment.
++     */
++    const char *server_path;
++
++    /*
++     * Host-owned native view to render into (NSView* / HWND / X11 Window id).
++     * When non-NULL the session is embedded: the host owns the window and the
++     * engine never shows, hides, resizes, moves or fullscreens it.
++     */
++    void *embed_native_view;
++
+     const char *crop;
+     const char *record_filename;
+     const char *window_title;
+--- a/app/src/scrcpy.c
++++ b/app/src/scrcpy.c
+@@ -428,6 +428,7 @@
+     struct sc_server_params params = {
+         .scid = scid,
+         .req_serial = options->serial,
++        .server_path = options->server_path,
+         .select_usb = options->select_usb,
+         .select_tcpip = options->select_tcpip,
+         .log_level = options->log_level,
+@@ -841,6 +842,7 @@
+             .hwdec_mode = options->hwdec_mode,
+             .fullscreen = options->fullscreen,
+             .start_fps_counter = options->start_fps_counter,
++            .native_view = options->embed_native_view,
+         };
+ 
+         if (!sc_screen_init(&s->screen, &screen_params)) {
+--- a/app/src/screen.h
++++ b/app/src/screen.h
+@@ -40,6 +40,14 @@
+     bool window_aspect_ratio_lock;
+     bool flex_display;
+ 
++    /*
++     * True when the video is rendered into a native view owned by the host
++     * application (AndroLaunch) instead of an SDL-created top-level window.
++     * In embedded mode the host is the only geometry/visibility authority:
++     * scrcpy never resizes, moves, shows, hides or fullscreens the window.
++     */
++    bool embedded;
++
+     struct sc_controller *controller;
+ 
+     struct sc_screen_bg_color {
+@@ -150,6 +158,14 @@
+ 
+     bool fullscreen;
+     bool start_fps_counter;
++
++    /*
++     * Host-owned native view to render into (NSView* on macOS, HWND on Windows,
++     * X11 Window id on Linux). When non-NULL the screen is embedded: no SDL
++     * top-level window is created and the host keeps full control of window
++     * geometry, visibility and fullscreen state.
++     */
++    void *native_view;
+ };
+ 
+ // initialize screen, create window, renderer and texture (window is hidden)
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -17,6 +17,11 @@
+ static void
+ set_aspect_ratio(struct sc_screen *screen, struct sc_size content_size) {
+     assert(content_size.width && content_size.height);
++
++    if (screen->embedded) {
++        // The host owns the window geometry: never constrain the host window.
++        return;
++    }
+ 
+     if (screen->window_aspect_ratio_lock) {
+         float ar = (float) content_size.width / content_size.height;
+@@ -529,6 +534,7 @@
+ 
+     screen->video = params->video;
+     screen->camera = params->camera;
++    screen->embedded = params->native_view != NULL;
+     screen->window_aspect_ratio_lock = params->window_aspect_ratio_lock;
+     screen->render_fit = params->render_fit;
+     screen->flex_display = params->flex_display;
+@@ -573,7 +579,11 @@
+     }
+ 
+     // Always create the window hidden to prevent blinking during initialization
+-    uint32_t window_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
++    // (unless it is a host-owned window, which the host already shows)
++    uint32_t window_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
++    if (!screen->embedded) {
++        window_flags |= SDL_WINDOW_HIDDEN;
++    }
+     if (params->always_on_top) {
+         window_flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+     }
+@@ -605,9 +615,15 @@
+         height = params->window_height;
+     }
+ 
+-    // The window will be positioned and sized on first video frame
+-    screen->window =
+-        sc_sdl_create_window(title, x, y, width, height, window_flags);
++    // The window will be positioned and sized on first video frame (unless the
++    // host owns the window, in which case its layout is used as-is)
++    if (screen->embedded) {
++        screen->window =
++            sc_sdl_create_window_embedded(params->native_view, window_flags);
++    } else {
++        screen->window =
++            sc_sdl_create_window(title, x, y, width, height, window_flags);
++    }
+     if (!screen->window) {
+         LOGE("Could not create window: %s", SDL_GetError());
+         goto error_destroy_fps_counter;
+@@ -660,7 +676,7 @@
+     screen->is_icon_active = false;
+     SDL_Surface *icon = sc_icon_load(SC_ICON_FILENAME_SCRCPY);
+     if (icon) {
+-        if (!SDL_SetWindowIcon(screen->window, icon)) {
++        if (!screen->embedded && !SDL_SetWindowIcon(screen->window, icon)) {
+             LOGW("Could not set window icon: %s", SDL_GetError());
+         }
+ 
+@@ -738,7 +754,12 @@
+     if (!screen->video) {
+         // Show the window immediately
+         screen->window_shown = true;
+-        sc_sdl_show_window(screen->window);
++        if (screen->embedded) {
++            // The host already shows its window
++            sc_screen_update_content_rect(screen);
++        } else {
++            sc_sdl_show_window(screen->window);
++        }
+ 
+         if (sc_screen_is_relative_mode(screen)) {
+             // Capture mouse immediately if video mirroring is disabled
+@@ -771,6 +792,21 @@
+ 
+ static void
+ sc_screen_show_initial_window(struct sc_screen *screen) {
++    if (screen->embedded) {
++        /*
++         * The video is rendered into a host-owned window: never position,
++         * resize, show, hide or fullscreen it. Just mark the surface ready,
++         * start the optional FPS counter and compute the viewport from the
++         * host view bounds.
++         */
++        if (screen->req.start_fps_counter) {
++            sc_fps_counter_start(&screen->fps_counter);
++        }
++        screen->window_shown = true;
++        sc_screen_update_content_rect(screen);
++        return;
++    }
++
+     int x = screen->req.x != SC_WINDOW_POSITION_UNDEFINED
+           ? screen->req.x : (int) SDL_WINDOWPOS_CENTERED;
+     int y = screen->req.y != SC_WINDOW_POSITION_UNDEFINED
+@@ -812,7 +848,9 @@
+ 
+ void
+ sc_screen_hide_window(struct sc_screen *screen) {
+-    sc_sdl_hide_window(screen->window);
++    if (!screen->embedded) {
++        sc_sdl_hide_window(screen->window);
++    }
+     screen->window_shown = false;
+ }
+ 
+@@ -879,6 +917,11 @@
+                    struct sc_size new_content_size) {
+     assert(screen->video);
+ 
++    if (screen->embedded) {
++        // Never auto-resize the host window on a frame dimension change
++        return;
++    }
++
+     struct sc_size target_size = new_content_size;
+     if (!screen->flex_display) {
+         struct sc_size window_size = sc_sdl_get_window_size(screen->window);
+@@ -900,7 +943,10 @@
+     assert(screen->video);
+ 
+     if (resize) {
+-        if (is_windowed(screen)) {
++        if (screen->embedded) {
++            // The host owns the window geometry: no auto-resize on frame
++            // dimension changes, and never ask the device for a display size.
++        } else if (is_windowed(screen)) {
+             resize_for_content(screen, screen->content_size, new_content_size);
+         } else if (screen->flex_display) {
+             // Force a display resize, the client cannot resize in fullscreen
+@@ -921,6 +967,11 @@
+ apply_pending_resize(struct sc_screen *screen) {
+     assert(screen->video);
+ 
++    if (screen->embedded) {
++        screen->resize_pending = false;
++        return;
++    }
++
+     assert(is_windowed(screen));
+     if (screen->resize_pending) {
+         resize_for_content(screen, screen->windowed_content_size,
+@@ -1055,6 +1106,11 @@
+ void
+ sc_screen_toggle_fullscreen(struct sc_screen *screen) {
+     assert(screen->video);
++
++    if (screen->embedded) {
++        LOGD("Fullscreen is managed by the host; ignoring the request");
++        return;
++    }
+ 
+     bool req_fullscreen =
+         !(SDL_GetWindowFlags(screen->window) & SDL_WINDOW_FULLSCREEN);
+@@ -1071,6 +1127,11 @@
+ void
+ sc_screen_resize_to_fit(struct sc_screen *screen) {
+     assert(screen->video);
++
++    if (screen->embedded) {
++        LOGD("Resize-to-fit is managed by the host; ignoring the request");
++        return;
++    }
+ 
+     if (!is_windowed(screen)) {
+         return;
+@@ -1136,6 +1197,11 @@
+ sc_screen_resize_to_pixel_perfect(struct sc_screen *screen) {
+     assert(screen->video);
+ 
++    if (screen->embedded) {
++        LOGD("Pixel-perfect resize is managed by the host; ignoring the request");
++        return;
++    }
++
+     if (!is_windowed(screen)) {
+         return;
+     }
+--- a/app/src/util/sdl.h
++++ b/app/src/util/sdl.h
+@@ -13,6 +13,20 @@
+ sc_sdl_create_window(const char *title, int64_t x, int64_t y, int64_t width,
+                      int64_t height, int64_t flags);
+ 
++/*
++ * Wrap an existing native view (macOS NSView, Windows HWND, X11/Wayland
++ * surface) in an SDL window instead of creating a top-level window.
++ *
++ * The SDL window is marked SDL_WINDOW_EXTERNAL: SDL never shows, hides,
++ * resizes, moves or destroys the host window. The host owns that window and
++ * its geometry; the engine only renders into the view.
++ *
++ * No title is applied: changing the host window's title would be fighting the
++ * host's chrome.
++ */
++SDL_Window *
++sc_sdl_create_window_embedded(void *native_view, int64_t flags);
++
+ struct sc_size
+ sc_sdl_get_window_size(SDL_Window *window);
+ 
+--- a/app/src/util/sdl.c
++++ b/app/src/util/sdl.c
+@@ -37,6 +37,47 @@
+     return window;
+ }
+ 
++SDL_Window *
++sc_sdl_create_window_embedded(void *native_view, int64_t flags) {
++    if (!native_view) {
++        return NULL;
++    }
++
++    SDL_PropertiesID props = SDL_CreateProperties();
++    if (!props) {
++        return NULL;
++    }
++
++    bool ok = SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
++                                   flags);
++#if defined(__APPLE__)
++    ok &= SDL_SetPointerProperty(props,
++                                 SDL_PROP_WINDOW_CREATE_COCOA_VIEW_POINTER,
++                                 native_view);
++#elif defined(_WIN32)
++    ok &= SDL_SetPointerProperty(props,
++                                 SDL_PROP_WINDOW_CREATE_WIN32_HWND_POINTER,
++                                 native_view);
++#elif defined(__linux__)
++    /* The host passes the X11 Window id (or, later, a Wayland surface). */
++    ok &= SDL_SetNumberProperty(props,
++                                SDL_PROP_WINDOW_CREATE_X11_WINDOW_NUMBER,
++                                (int64_t) (uintptr_t) native_view);
++#else
++    (void) native_view;
++    ok = false;
++#endif
++
++    if (!ok) {
++        SDL_DestroyProperties(props);
++        return NULL;
++    }
++
++    SDL_Window *window = SDL_CreateWindowWithProperties(props);
++    SDL_DestroyProperties(props);
++    return window;
++}
++
+ struct sc_size
+ sc_sdl_get_window_size(SDL_Window *window) {
+     int width;

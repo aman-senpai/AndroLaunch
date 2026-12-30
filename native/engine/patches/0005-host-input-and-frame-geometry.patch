@@ -1,0 +1,28 @@
+Host-owned input and frame geometry. Scroll coordinates come from the event,
+not SDL's global mouse state, which AppKit owns in an embedded application.
+
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -253,4 +253,9 @@
+ sc_screen_update_content_rect(struct sc_screen *screen) {
++    SDL_PropertiesID props = SDL_GetWindowProperties(screen->window);
++    SDL_SetNumberProperty(props, "andro.video.width", screen->content_size.width);
++    SDL_SetNumberProperty(props, "andro.video.height", screen->content_size.height);
++    SDL_SetPointerProperty(props, "andro.controller", screen->controller);
++
+     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
+     compute_content_rect(window_size, screen->content_size,
+                          screen->is_icon_active, screen->render_fit,
+--- a/app/src/input_manager.c
++++ b/app/src/input_manager.c
+@@ -1021,8 +1021,6 @@
+     // mouse_x and mouse_y are expressed in pixels relative to the window
+-    float mouse_x;
+-    float mouse_y;
+-    uint32_t buttons = SDL_GetMouseState(&mouse_x, &mouse_y);
+-    (void) buttons; // Actual buttons are tracked manually to ignore shortcuts
++    float mouse_x = event->mouse_x;
++    float mouse_y = event->mouse_y;
+ 
+     struct sc_mouse_scroll_event evt = {
+         .position = sc_input_manager_get_position(im, mouse_x, mouse_y),

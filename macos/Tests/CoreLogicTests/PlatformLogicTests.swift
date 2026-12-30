@@ -269,7 +269,7 @@ private func runCameraTests() {
 
     suite("CameraPreviewState honesty") {
         var state = CameraPreviewState()
-        expect(!state.canPreview, "no device and no scrcpy means preview is unavailable")
+        expect(!state.canPreview, "no device and no native mirror engine means preview is unavailable")
         expect(
             state.statusSummary == "No device connected",
             "the header says there is no device")
@@ -277,13 +277,13 @@ private func runCameraTests() {
         state.deviceID = "R58M12345"
         state.deviceName = "Pixel"
         state.isDeviceConnected = true
-        expect(!state.canPreview, "a device alone is not enough without scrcpy")
+        expect(!state.canPreview, "a device alone is not enough without the native mirror engine")
         expect(
-            state.statusSummary.contains("scrcpy"),
-            "missing scrcpy is named in the status")
+            state.statusSummary.contains("mirror engine"),
+            "missing native mirror engine is named in the status")
 
-        state.isScrcpyAvailable = true
-        expect(state.canPreview, "device plus scrcpy can preview")
+        state.isNativeAvailable = true
+        expect(state.canPreview, "device plus native mirror engine can preview")
         expect(state.primaryActionTitle == "Start preview", "primary action starts preview")
         state.isPreviewing = true
         expect(state.primaryActionTitle == "Stop preview", "primary action stops preview")

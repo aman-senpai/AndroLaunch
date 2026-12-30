@@ -13,6 +13,7 @@
 //      CameraSettingsRows(state: ..., actions: ...)
 //
 
+import AVFoundation
 import SwiftUI
 
 // MARK: - Section
@@ -44,6 +45,12 @@ struct CameraSettingsRows: View {
                 disconnectedNote
             }
             controls
+            Toggle(
+                "Route phone microphone to BlackHole 2ch",
+                isOn: Binding(
+                    get: { state.routeMicrophone },
+                    set: actions.setRouteMicrophone))
+                .disabled(!state.canPreview)
             previewActions
             if let message = state.message {
                 messageBanner(message)
@@ -52,6 +59,7 @@ struct CameraSettingsRows: View {
                 HubNote(text: hint, icon: "arrow.clockwise")
             }
             extensionBlock
+            CameraSystemInputs(openSettings: actions.openExtensionSettings)
             HubNote(text: state.note)
         }
     }
@@ -326,6 +334,83 @@ struct CameraSettingsRows: View {
     }
 }
 
+// MARK: - System camera inputs
+
+/// Lists the cameras macOS currently exposes to call apps. This is the same
+/// list Zoom/FaceTime show in their camera picker, so it answers "where is the
+/// phone camera?" without guessing: the phone appears here only through USB
+/// Webcam mode, a virtual camera such as OBS, or an installed AndroLaunch
+/// Camera extension.
+struct CameraSystemInputs: View {
+    var openSettings: () -> Void = {}
+    @State private var names: [String] = []
+    @State private var loaded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Camera inputs on this Mac")
+                    .font(.hubRowTitle)
+                    .foregroundStyle(HubColor.textPrimary)
+                Spacer(minLength: 4)
+                Button("Refresh") { reload() }
+                    .buttonStyle(.plain)
+                    .font(.hubCaption)
+                    .foregroundStyle(HubColor.accent)
+            }
+            if names.isEmpty {
+                Text(loaded ? "No camera inputs are available right now." : "Checking…")
+                    .font(.hubCaption)
+                    .foregroundStyle(HubColor.textTertiary)
+            } else {
+                ForEach(names, id: \.self) { name in
+                    HStack(spacing: 6) {
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(HubColor.textTertiary)
+                        Text(name)
+                            .font(.hubCaption)
+                            .foregroundStyle(HubColor.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            if loaded && !names.contains(where: {
+                $0.localizedCaseInsensitiveContains("AndroLaunch")
+            }) {
+                Text(
+                    "AndroLaunch Camera is not listed. The phone feed reaches call apps through USB Webcam mode, OBS Virtual Camera, or a camera system extension."
+                )
+                .font(.hubCaption)
+                .foregroundStyle(HubColor.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(
+                "Disabled virtual cameras (for example OBS Virtual Camera) do not appear here until you enable them in System Settings › General › Login Items & Extensions › Camera Extensions."
+            )
+            .font(.hubCaption)
+            .foregroundStyle(HubColor.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+            Button("Open Camera Extensions settings", action: openSettings)
+                .buttonStyle(.plain)
+                .font(.hubCaption)
+                .foregroundStyle(HubColor.accent)
+        }
+        .padding(.horizontal, HubMetric.rowPaddingH)
+        .onAppear(perform: reload)
+    }
+
+    private func reload() {
+        let types: [AVCaptureDevice.DeviceType] = [
+            .builtInWideAngleCamera, .external, .continuityCamera,
+        ]
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: types, mediaType: .video, position: .unspecified)
+        names = session.devices.map(\.localizedName).sorted()
+        loaded = true
+    }
+}
+
 // MARK: - Preview
 
 #if DEBUG
@@ -342,7 +427,7 @@ struct CameraSettingsRows: View {
             state.deviceID = "R58M12ABCDE"
             state.deviceName = "Pixel 9 Pro"
             state.isDeviceConnected = true
-            state.isScrcpyAvailable = true
+            state.isNativeAvailable = true
             state.extensionStatus = .unavailable(
                 "No signed camera extension is installed on this Mac.")
             render(

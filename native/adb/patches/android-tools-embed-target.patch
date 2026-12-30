@@ -1,0 +1,90 @@
+--- a/vendor/CMakeLists.adb.txt
++++ b/vendor/CMakeLists.adb.txt
+@@ -82,7 +82,9 @@
+ endif()
+ 
+ add_library(libadb STATIC ${libadb_SOURCES})
+-target_compile_definitions(libadb PRIVATE -D_GNU_SOURCE)
++# The embedding library provides its own entry point; keep the adb CLI's main()
++# out of the shared object.
++target_compile_definitions(libadb PRIVATE -D_GNU_SOURCE main=adb_cli_main)
+ target_compile_definitions(libadb PUBLIC -DADB_HOST=1)
+ target_include_directories(libadb PUBLIC
+ 	boringssl/include
+@@ -263,4 +265,76 @@
+ 
+ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/adb/docs/user/adb.1)
+ 	install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/adb/docs/user/adb.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
++endif()
++
++
++# --- AndroLaunch in-process adb library -------------------------------------
++# Builds the AOSP adb host server + client into a shared library that runs the
++# adb server on a worker thread inside the application process.
++if(NOT ANDRO_ADB_SOURCE_DIR)
++	message(FATAL_ERROR "ANDRO_ADB_SOURCE_DIR must point at native/adb")
++endif()
++
++set(ANDRO_ADB_HOST_SOURCES
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/adb.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/adb_io.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/adb_listeners.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/adb_trace.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/adb_unique_fd.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/adb_utils.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/fdevent/fdevent.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/fdevent/fdevent_poll.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/fdevent/fdevent_epoll.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/shell_service_protocol.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/sockets.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/socket_spec.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/transport.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/transport_fd.cpp
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb/types.cpp)
++
++add_library(andro_adb SHARED
++	${ANDRO_ADB_SOURCE_DIR}/src/andro_adb.cpp
++	${ANDRO_ADB_HOST_SOURCES})
++target_include_directories(andro_adb PUBLIC ${ANDRO_ADB_SOURCE_DIR}/include)
++target_include_directories(andro_adb PRIVATE
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/adb
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/core/include
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/libbase/include
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/core/libcrypto_utils/include
++	${ANDROID_TOOLS_SOURCE_DIR}/vendor/boringssl/include
++	${CMAKE_CURRENT_BINARY_DIR}/..)
++target_link_libraries(andro_adb PRIVATE
++	libadb
++	libadb_crypto_defaults
++	libadb_tls_connection_defaults
++	libbase
++	libcrypto
++	libadb_sysdeps
++	libcutils
++	libdiagnoseusb
++	liblog
++	libzip
++	crypto
++	ssl
++	protobuf::libprotobuf
++	PkgConfig::libbrotlicommon
++	PkgConfig::libbrotlidec
++	PkgConfig::libbrotlienc
++	PkgConfig::liblz4
++	Threads::Threads
++	z
++	PkgConfig::libzstd)
++if(ANDROID_TOOLS_USE_BUNDLED_LIBUSB)
++	target_link_libraries(andro_adb PRIVATE android_tools_libusb)
++else()
++	target_link_libraries(andro_adb PRIVATE PkgConfig::libusb-1.0)
+ endif()
++if(APPLE)
++	target_link_libraries(andro_adb PRIVATE
++		"-framework CoreFoundation"
++		"-framework IOKit")
++endif()
++
++# Development smoke harness (not installed).
++add_executable(andro_adb_smoke ${ANDRO_ADB_SOURCE_DIR}/tests/andro_adb_smoke.cpp)
++target_link_libraries(andro_adb_smoke PRIVATE andro_adb)

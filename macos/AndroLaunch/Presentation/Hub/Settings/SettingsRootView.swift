@@ -11,6 +11,7 @@
 //  Platform-blocked rows are disabled and say why; there are no dead buttons.
 //
 
+import AppKit
 import SwiftUI
 
 struct SettingsRootView: View {
@@ -46,14 +47,31 @@ struct SettingsRootView: View {
     }
 
     var body: some View {
-        Group {
-            if embedded {
-                sections
-                    .transition(.opacity)
-            } else {
-                HubPage {
+        VStack(spacing: 0) {
+            Group {
+                if embedded {
                     sections
+                        .transition(.opacity)
+                } else {
+                    HubPage {
+                        sections
+                    }
                 }
+            }
+            // Persistent Quit footer. In the full (non-embedded) layout it
+            // sits *outside* `HubPage`'s `ScrollView`, so it stays pinned at
+            // the bottom and never scrolls away. In embedded (dashboard)
+            // mode `DeviceDashboardView` owns the single pinned footer via
+            // `safeAreaInset` outside its outer `ScrollView`, so the
+            // embedded surface renders none — exactly one owner per path.
+            if !embedded {
+                SettingsQuitFooter(isPreview: store.isPreview)
+                    .padding(.horizontal, HubMetric.pagePadding)
+                    .padding(.top, 10)
+                    .padding(.bottom, 16)
+                    // Opaque backing so nothing bleeds through the
+                    // translucent destructive capsule.
+                    .background(HubColor.background)
             }
         }
         .sheet(item: $sheet) { destination in
@@ -118,6 +136,34 @@ struct SettingsRootView: View {
 
             SettingsAboutSection(showLicenses: { sheet = .licenses })
         }
+    }
+}
+// MARK: - Quit footer
+
+/// Full-width destructive Quit control, rendered outside the scrollable
+/// Settings content in both layouts so it stays pinned at the bottom.
+///
+/// Calls `NSApp.terminate` (real app termination — *not* `exit(_:)`,
+/// which would bypass AppKit's termination lifecycle). No AppDelegate
+/// callback is needed: `applicationWillTerminate` already stops the
+/// shared mirror window, and the dashboard/panel chrome tears down with
+/// the process.
+struct SettingsQuitFooter: View {
+    var isPreview: Bool = false
+
+    var body: some View {
+        HubActionButton(
+            title: "Quit AndroLaunch",
+            icon: "power",
+            style: .destructive,
+            fullWidth: true,
+            enabled: !isPreview
+        ) {
+            NSApp.terminate(nil)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Quit AndroLaunch")
+        .accessibilityHint("Quits AndroLaunch")
     }
 }
 

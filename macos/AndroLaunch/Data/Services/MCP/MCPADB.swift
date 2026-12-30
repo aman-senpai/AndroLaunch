@@ -4,9 +4,10 @@
 //
 //  Blocking ADB + companion transport for the stdio MCP server. The server is a
 //  headless process that starts before the app's services, so it cannot reuse
-//  `ADBService` (whose API is completion-based on the main run loop). It uses a
-//  small synchronous process runner with a deadline, and checks the Settings
-//  stop sentinel while a command is running so "Stop server" aborts work.
+//  `ADBService` (whose API is completion-based on the main run loop). It drives
+//  the in-process adb bridge synchronously, applies per-call deadlines, and
+//  checks the Settings stop sentinel while a command is running so "Stop
+//  server" aborts work. No adb executable is located or launched.
 //
 
 import Foundation
@@ -59,149 +60,109 @@ struct MCPADBRunResult {
 
 // MARK: - Client
 
+/// Synchronous facade over the in-process adb bridge. The MCP server is a
+/// headless process that starts before the app's services, so it cannot use the
+/// completion-based `ADBService`. Every call is executed by the linked adb
+/// library; no `adb` executable is located or spawned.
 final class MCPADBClient {
     private let log: MCPActivityLog
-    private let fileManager: FileManager
-    private var locatedBinary: String??
 
     /// Per-serial host port assigned by `adb forward tcp:0`. The adb server's
     /// forward table is process-global, so a single fixed port would route a
     /// second phone's companion calls to the first phone's forward.
     private var companionPorts: [String: UInt16] = [:]
 
-    init(log: MCPActivityLog = MCPActivityLog(), fileManager: FileManager = .default) {
+    init(log: MCPActivityLog = MCPActivityLog()) {
         self.log = log
-        self.fileManager = fileManager
     }
 
-    // MARK: Binary discovery
+    // MARK: Native runner
 
-    var binaryPath: String? {
-        if let locatedBinary { return locatedBinary }
-        let found = Self.locateADB(fileManager: fileManager)
-        locatedBinary = found
-        return found
-    }
-
-    static func locateADB(fileManager: FileManager = .default) -> String? {
-        var candidates: [String] = []
-        if let bundled = Bundle.main.url(forResource: "adb", withExtension: nil)?.path {
-            candidates.append(bundled)
-        }
-        let environment = ProcessInfo.processInfo.environment
-        if let configured = environment["ANDROLAUNCH_ADB_PATH"], !configured.isEmpty {
-            candidates.append(configured)
-        }
-        let home = NSHomeDirectory()
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
-            "/usr/bin/adb",
-            "\(home)/Library/Android/sdk/platform-tools/adb",
-            "\(home)/Documents/android/platform-tools/adb",
-            "/Library/Android/sdk/platform-tools/adb",
-        ])
-        if let path = environment["PATH"] {
-            for directory in path.split(separator: ":") {
-                candidates.append(String(directory) + "/adb")
-            }
-        }
-        for candidate in candidates
-        where fileManager.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-        return nil
-    }
-
-    // MARK: Process runner
-
+    /// Maps the adb argument forms this server produces onto native bridge
+    /// calls, preserving stdout/stderr separation, the remote exit code, the
+    /// deadline, and the Settings stop sentinel.
     func run(arguments: [String], timeout: TimeInterval) throws -> MCPADBRunResult {
-        guard let binary = binaryPath else {
-            throw MCPToolError.adbUnavailable(
-                "ADB was not found. Install Android platform-tools or make `adb` available "
-                    + "on PATH, then reconnect.")
-        }
         let startedAt = Date()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = arguments
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-        process.standardInput = FileHandle.nullDevice
-        process.environment = ProcessInfo.processInfo.environment
+        var remaining = arguments
+        var serial: String?
+        if remaining.count >= 2, remaining[0] == "-s" {
+            serial = remaining[1]
+            remaining.removeFirst(2)
+        }
+        guard let verb = remaining.first else {
+            throw MCPToolError.executionFailed("ADB was called without a command.")
+        }
+        let tail = Array(remaining.dropFirst())
+
+        let operation = AdbBridge.Operation()
+        let stopCheck: () -> Bool = { [log] in log.stopRequested }
+
+        func requireSerial() throws -> String {
+            guard let serial else {
+                throw MCPToolError.executionFailed("ADB command needs a device serial.")
+            }
+            return serial
+        }
 
         do {
-            try process.run()
-        } catch {
-            throw MCPToolError.executionFailed(
-                "Could not launch ADB: \(error.localizedDescription)")
-        }
+            switch verb {
+            case "devices":
+                let output = try AdbBridge.shared.devicesSynchronously(
+                    timeout: timeout, operation: operation, shouldCancel: stopCheck)
+                return Self.result(
+                    status: 0, stdout: Data(output.utf8), stderr: "",
+                    startedAt: startedAt)
 
-        // Drain both pipes concurrently: screenshots and dumps can exceed a pipe
-        // buffer, and a blocked child would otherwise look like a timeout.
-        let outputBox = MCPDataBox()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outputBox.stdout = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outputBox.stderr = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
+            case "shell":
+                let command = tail.joined(separator: " ")
+                let output = try AdbBridge.shared.shellOutputSynchronously(
+                    serial: try requireSerial(), command: command, timeout: timeout,
+                    operation: operation, shouldCancel: stopCheck)
+                return Self.result(
+                    status: output.status, stdout: output.stdout, stderr: output.stderr,
+                    startedAt: startedAt)
 
-        let deadline = startedAt.addingTimeInterval(timeout)
-        var timedOut = false
-        var stopped = false
-        var sentinelCheckedAt = Date.distantPast
-        while process.isRunning {
-            let now = Date()
-            // The sentinel check is cheap, but not per-50ms cheap on a slow disk.
-            if now.timeIntervalSince(sentinelCheckedAt) >= 0.2 {
-                sentinelCheckedAt = now
-                if log.stopRequested {
-                    stopped = true
-                    break
+            case "exec-out":
+                let data = try AdbBridge.shared.execOutSynchronously(
+                    serial: try requireSerial(), command: tail.joined(separator: " "),
+                    timeout: timeout, operation: operation, shouldCancel: stopCheck)
+                return Self.result(
+                    status: 0, stdout: data, stderr: "", startedAt: startedAt)
+
+            case "forward":
+                guard tail.count >= 2 else {
+                    throw MCPToolError.executionFailed("ADB forward needs local and remote specs.")
                 }
-            }
-            if now >= deadline {
-                timedOut = true
-                break
-            }
-            usleep(50_000)
-        }
-        if process.isRunning {
-            process.terminate()
-            if !waitForExit(process, within: 2) {
-                kill(process.processIdentifier, SIGKILL)
-            }
-        }
-        process.waitUntilExit()
-        _ = group.wait(timeout: .now() + 5)
+                let resolved = try AdbBridge.shared.forwardSynchronously(
+                    serial: try requireSerial(), local: tail[0], remote: tail[1],
+                    timeout: timeout, operation: operation, shouldCancel: stopCheck)
+                return Self.result(
+                    status: 0, stdout: Data(resolved.utf8), stderr: "",
+                    startedAt: startedAt)
 
-        if stopped { throw MCPToolError.stopped }
-        if timedOut {
-            throw MCPToolError.executionFailed(
-                "ADB did not finish within \(Int(timeout.rounded())) seconds.")
+            default:
+                throw MCPToolError.executionFailed(
+                    "Unsupported adb operation “\(verb)” for the in-process bridge.")
+            }
+        } catch let error as AdbBridge.BridgeError {
+            switch error {
+            case .stopped, .cancelled:
+                throw MCPToolError.stopped
+            case .timedOut:
+                throw MCPToolError.executionFailed(
+                    "ADB did not finish within \(Int(timeout.rounded())) seconds.")
+            default:
+                throw MCPToolError.executionFailed(error.localizedDescription)
+            }
         }
-
-        return MCPADBRunResult(
-            status: process.terminationStatus,
-            stdout: outputBox.stdout,
-            stderr: String(decoding: outputBox.stderr, as: UTF8.self),
-            elapsed: Date().timeIntervalSince(startedAt))
     }
 
-    private func waitForExit(_ process: Process, within seconds: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while process.isRunning && Date() < deadline {
-            usleep(50_000)
-        }
-        return !process.isRunning
+    private static func result(
+        status: Int32, stdout: Data, stderr: String, startedAt: Date
+    ) -> MCPADBRunResult {
+        MCPADBRunResult(
+            status: status, stdout: stdout, stderr: stderr,
+            elapsed: Date().timeIntervalSince(startedAt))
     }
 
     // MARK: Devices
@@ -305,8 +266,7 @@ final class MCPADBClient {
                 "Screenshot failed: \(result.trimmedError.isEmpty ? result.trimmedOutput : result.trimmedError)")
         }
         throw MCPToolError.executionFailed(
-            "ADB returned no PNG. This adb version may not support exec-out; update "
-                + "platform-tools.")
+            "The device returned no PNG screenshot data.")
     }
 
     // MARK: Companion bridge (clipboard + notifications)
@@ -471,11 +431,4 @@ final class MCPADBClient {
                 "The loopback companion bridge is only available on macOS.")
         }
     #endif
-}
-
-// MARK: - Pipe collection
-
-private final class MCPDataBox {
-    var stdout = Data()
-    var stderr = Data()
 }

@@ -25,23 +25,35 @@ protocol ADBServiceProtocol {
     // Changed apps publisher to include the deviceID
     var apps: PassthroughSubject<(String, [AndroidApp]), Never> { get }
     var error: PassthroughSubject<String?, Never> { get }
+    /// Display token for the in-process backend ("Embedded adb"). Kept for
+    /// callers that previously received an executable path; it is never a
+    /// filesystem path and must never be passed to `Process`.
     var adbPath: String? { get }
+    /// True when device operations run through the in-process adb library, so
+    /// no external `adb` executable or server process is involved.
+    var isEmbeddedADB: Bool { get }
 
     // Methods to be implemented by conforming types
+    /// Returns the display token for the in-process backend ("Embedded adb").
     func detectADBPath() -> String?
+    /// Runs an adb-style command through the in-process library. Unknown shapes
+    /// fail explicitly; there is no executable fallback.
+    func executeADBCommand(
+        arguments: [String],
+        completion: @escaping (Bool, String?, String?) -> Void)
     func findADB()
     func listDevices()
     func startADBDaemon()
     func fetchApps(for deviceID: String)
+    func mirrorDevice(
+        deviceID: String, deviceName: String?, audioEnabled: Bool, clipboardEnabled: Bool,
+        maxSize: Int?, maxFPS: Int?, bitRate: Int?, orientation: String?, borderless: Bool,
+        flexDisplay: Bool)
     func launchApp(
         packageID: String, deviceID: String, appName: String?, deviceName: String?,
         audioEnabled: Bool, resolution: Int, clipboardEnabled: Bool, flexDisplay: Bool,
         useVirtualDisplay: Bool)
     func launchCamera(deviceID: String, facing: CameraFacing)
-    func mirrorDevice(
-        deviceID: String, deviceName: String?, audioEnabled: Bool, clipboardEnabled: Bool,
-        maxSize: Int?, maxFPS: Int?, bitRate: Int?, orientation: String?, borderless: Bool,
-        flexDisplay: Bool)
     func mirrorCamera(
         deviceID: String, deviceName: String?, audioEnabled: Bool, facing: String?, fps: Int?,
         size: Int?, bitRate: Int?, orientation: String?, aspectRatio: String?)
