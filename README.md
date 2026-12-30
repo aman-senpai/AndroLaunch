@@ -1,10 +1,31 @@
-# AndroLaunch - Your Android Device Management App for macOS, Windows & Linux
+<div align="center">
+<img src="site/icon.png" alt="" width="92">
 
-<p align="center">
-  <img src="https://github.com/user-attachments/assets/1da15d00-ab8a-4afb-8d26-fd23ae3a3cda" alt="AndroLaunch" width="150">
-</p>
+# AndroLaunch
 
-**AndroLaunch** connects your Android devices to your desktop using ADB and scrcpy. Mirror your screen, manage apps, and move files through native macOS, Windows, and KDE Plasma interfaces. Developer tools remain available without getting in the way of everyday tasks.
+**Mirror your phone, move files and open Android apps from your Mac, Windows PC or KDE desktop.**
+
+[Website](https://aman-senpai.github.io/AndroLaunch/) · [Download](https://aman-senpai.github.io/AndroLaunch/#install) · [Release notes](https://github.com/aman-senpai/AndroLaunch/releases) · [Report a problem](https://github.com/aman-senpai/AndroLaunch/issues)
+
+![Mirrored Android windows on a Mac](site/desktop.webp)
+</div>
+
+## Quick start
+
+**macOS 15.3+** · [Download ZIP](https://github.com/aman-senpai/AndroLaunch/releases/download/v0.3.9/v0.3.9-macos.zip) or use Homebrew
+
+```sh
+brew install --cask aman-senpai/apps/androlaunch
+```
+
+**Windows x64** · [Get the installer](https://github.com/aman-senpai/AndroLaunch/releases/download/v0.4.0/AndroLaunch-0.4.0-windows-x64-setup.exe) for Windows 10 (1809+) or 11.<br>
+**Linux** · [Install the KDE Plasma 6 widget](https://github.com/aman-senpai/AndroLaunch/tree/master/kde).
+
+Connect your phone over USB, enable USB debugging and approve the computer on your phone. Pick the device in AndroLaunch to start mirroring. For wireless pairing, see the device setup steps below.
+
+The latest Windows installer is 0.4.0. The Mac ZIP is 0.3.9. Some features described below require a source build.
+
+If AndroLaunch helps you, [star the project](https://github.com/aman-senpai/AndroLaunch) or [tell us what could work better](https://github.com/aman-senpai/AndroLaunch/issues).
 
 ## 🚀 Key Features at a Glance
 
@@ -24,18 +45,6 @@
 | Develop | Access shell, Logcat, saved commands, reboot modes, and optional Android emulators. |
 
 Platform capabilities differ; Windows capture/quick actions and the transfer queue described below are not claims of identical features on macOS or KDE.
-
-## 🧪 Verify the macOS milestone
-
-```bash
-./scripts/verify-milestone.sh
-```
-
-This builds the macOS app, runs the Foundation logic suite, builds the
-Android companion, renders the dashboard and platform snapshots to `build/`, launches the
-app once, and exercises the local MCP server over stdio. The individual scripts are
-`scripts/build-macos.sh`, `scripts/test-macos-logic.sh`,
-`scripts/render-hub-snapshots.sh` and `android/build.sh`.
 
 ## 🛠️ Setup: Get Started in Minutes
 
@@ -354,6 +363,18 @@ Clipboard contents may contain passwords or other sensitive text. Enable sharing
   <img alt="" src="https://github.com/user-attachments/assets/6aed1028-4f55-4a5c-bea0-19e30b1b0419" width="18%"/>
   <img alt="Manage Commands" src="https://github.com/user-attachments/assets/6390befe-24b6-4fa7-8409-99fe612f72a6" width="25%"/>
 </p>
+
+## 🧪 Verify the macOS milestone
+
+```bash
+./scripts/verify-milestone.sh
+```
+
+This builds the macOS app, runs the Foundation logic suite, builds the
+Android companion, renders the dashboard and platform snapshots to `build/`, launches the
+app once, and exercises the local MCP server over stdio. The individual scripts are
+`scripts/build-macos.sh`, `scripts/test-macos-logic.sh`,
+`scripts/render-hub-snapshots.sh` and `android/build.sh`.
 
 ## License 📄
 

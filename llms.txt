@@ -1,0 +1,10 @@
+# AndroLaunch
+
+> Mirror Android with scrcpy, move files and launch apps over USB or Wi-Fi. Get AndroLaunch for macOS, Windows or KDE Plasma 6.
+
+## Resources
+
+- [Install](https://aman-senpai.github.io/AndroLaunch/#install)
+- [Documentation](https://github.com/aman-senpai/AndroLaunch#readme)
+- [Releases](https://github.com/aman-senpai/AndroLaunch/releases)
+- [Known issues](https://github.com/aman-senpai/AndroLaunch/issues)
