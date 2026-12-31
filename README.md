@@ -1,14 +1,16 @@
 <div align="center">
 <img src="site/icon.png" alt="" width="92">
 
-# AndroLaunch
+# AndroLaunch — scrcpy GUI and Android screen mirroring
 
-**Mirror your phone, move files and open Android apps from your Mac, Windows PC or KDE desktop.**
+**Use a scrcpy GUI to mirror your phone, move files and open Android apps on Mac, Windows or KDE Plasma.**
 
 [Website](https://aman-senpai.github.io/AndroLaunch/) · [Download](https://aman-senpai.github.io/AndroLaunch/#install) · [Release notes](https://github.com/aman-senpai/AndroLaunch/releases) · [Report a problem](https://github.com/aman-senpai/AndroLaunch/issues)
 
 ![Mirrored Android windows on a Mac](site/desktop.webp)
 </div>
+
+[scrcpy GUI for Mac and Windows](https://aman-senpai.github.io/AndroLaunch/scrcpy-gui/) · [Wireless ADB pairing and troubleshooting](https://aman-senpai.github.io/AndroLaunch/wireless-adb/)
 
 ## Quick start
 

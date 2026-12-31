@@ -1,1 +1,5 @@
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://aman-senpai.github.io/AndroLaunch/</loc></url></urlset>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://aman-senpai.github.io/AndroLaunch/</loc></url>
+  <url><loc>https://aman-senpai.github.io/AndroLaunch/scrcpy-gui/</loc></url>
+  <url><loc>https://aman-senpai.github.io/AndroLaunch/wireless-adb/</loc></url>
+</urlset>

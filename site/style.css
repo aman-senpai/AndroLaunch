@@ -326,3 +326,67 @@ footer {
     transition: none !important;
   }
 }
+
+.guides {
+  padding-block: 1rem clamp(4rem, 8vw, 9rem);
+}
+.guides h2,
+.guide h2 {
+  font-size: clamp(26px, 3vw, 44px);
+  letter-spacing: -0.05em;
+  line-height: 1.15;
+}
+.guides h2 {
+  margin-bottom: 1em;
+}
+.guides a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1em;
+  padding: 1.35em 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  font-size: clamp(18px, 2vw, 28px);
+  letter-spacing: -0.04em;
+}
+.guides span,
+.guide .label {
+  color: var(--accent);
+}
+.guide {
+  max-width: 880px;
+  margin: auto;
+  padding: 5vw 6vw 8vw;
+  box-sizing: content-box;
+}
+.guide h1 {
+  font-size: clamp(38px, 6vw, 84px);
+  text-wrap: balance;
+  letter-spacing: -0.065em;
+}
+.guide .label {
+  display: block;
+  margin-bottom: 2em;
+  font-size: 15px;
+}
+.guide p {
+  max-width: 66ch;
+  line-height: 1.75;
+  font-size: clamp(17px, 1.5vw, 20px);
+}
+.guide p a {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.guide h2 {
+  margin-top: 1.6em;
+}
+.guide img {
+  width: 100%;
+  height: auto;
+  margin-top: 1.2em;
+  border-radius: 18px;
+}
+.guide .actions {
+  margin-top: 3em;
+}

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Mirror Android over Wi-Fi with wireless ADB | AndroLaunch</title>
+    <meta
+      name="description"
+      content="Pair an Android 11 or newer phone with AndroLaunch over Wi-Fi. Learn which port to use, when to reconnect and how to stop wireless debugging."
+    />
+    <link
+      rel="canonical"
+      href="https://aman-senpai.github.io/AndroLaunch/wireless-adb/"
+    />
+    <link rel="icon" href="../site/icon.png" />
+    <link rel="stylesheet" href="../site/style.css" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="Mirror Android over Wi-Fi with wireless ADB | AndroLaunch"
+    />
+    <meta
+      property="og:description"
+      content="Pair an Android 11 or newer phone with AndroLaunch over Wi-Fi. Learn which port to use, when to reconnect and how to stop wireless debugging."
+    />
+    <meta
+      property="og:url"
+      content="https://aman-senpai.github.io/AndroLaunch/wireless-adb/"
+    />
+    <meta
+      property="og:image"
+      content="https://aman-senpai.github.io/AndroLaunch/site/share.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "Mirror Android over Wi-Fi with wireless ADB",
+        "url": "https://aman-senpai.github.io/AndroLaunch/wireless-adb/",
+        "description": "Pair an Android 11 or newer phone with AndroLaunch over Wi-Fi. Learn which port to use, when to reconnect and how to stop wireless debugging.",
+        "image": "https://aman-senpai.github.io/AndroLaunch/site/desktop.webp",
+        "inLanguage": "en",
+        "about": {
+          "@type": "SoftwareApplication",
+          "name": "AndroLaunch",
+          "url": "https://aman-senpai.github.io/AndroLaunch/"
+        }
+      }
+    </script>
+  </head>
+  <body class="android">
+    <header>
+      <a class="brand" href="../"
+        ><img
+          src="../site/icon.png"
+          width="44"
+          height="44"
+          alt=""
+        />AndroLaunch</a
+      >
+      <nav>
+        <a href="../#tour">Features</a><a href="../#install">Install</a
+        ><a href="https://github.com/aman-senpai/AndroLaunch">GitHub ↗</a>
+      </nav>
+    </header>
+    <main>
+      <article class="guide">
+        <a class="label" href="../">← AndroLaunch / Setup guide</a>
+        <h1>Mirror Android over Wi-Fi with wireless ADB</h1>
+        <p>
+          Pair an Android 11 or newer phone with AndroLaunch over Wi-Fi. Learn
+          which port to use, when to reconnect and how to stop wireless
+          debugging.
+        </p>
+        <img
+          src="../site/desktop.webp"
+          width="1500"
+          height="938"
+          alt="AndroLaunch showing multiple mirrored Android windows on a Mac"
+        />
+        <h2>Check the network before pairing</h2>
+        <p>
+          Use Android 11 or later and connect your computer and phone to the
+          same trusted Wi-Fi network. Unlock the phone and open Developer
+          options → Wireless debugging. Guest networks sometimes prevent devices
+          from reaching each other. A working USB session provides a useful
+          baseline if wireless mirroring fails.
+        </p>
+        <h2>Use the pairing port first</h2>
+        <p>
+          On the phone, choose Pair device with pairing code. Keep that dialog
+          open. In AndroLaunch, select wireless pairing and enter the address,
+          port and six-digit code from that dialog. Use the values together
+          while the dialog is open. Keep the code private.
+        </p>
+        <h2>Paired but still offline?</h2>
+        <p>
+          The main Wireless debugging screen shows the connection address and
+          port. The temporary pairing dialog has its own port. If the computer
+          is already listed under Paired devices, return to the main screen and
+          use its current address for a manual connection. Recheck it after
+          changing networks or restarting wireless debugging.
+        </p>
+        <h2>Finish the session</h2>
+        <p>
+          Select the connected device and start mirroring. If USB is also
+          connected, unplug the cable to confirm the wireless session works.
+          When finished, stop mirroring and turn off Wireless debugging. On a
+          shared computer, also remove the pairing under Paired devices on the
+          phone.
+        </p>
+        <div class="actions">
+          <a class="primary" href="../#install">Get AndroLaunch ↓</a
+          ><a href="https://github.com/aman-senpai/AndroLaunch"
+            >Star on GitHub ↗</a
+          >
+        </div>
+      </article>
+      <section class="guides">
+        <h2>More guides</h2>
+        <a href="../scrcpy-gui/"
+          >scrcpy GUI for Mac and Windows<span aria-hidden="true">↗</span></a
+        >
+      </section>
+    </main>
+    <footer>
+      <a href="../">AndroLaunch</a
+      ><a href="https://github.com/aman-senpai/AndroLaunch/issues"
+        >Report an issue ↗</a
+      >
+    </footer>
+  </body>
+</html>

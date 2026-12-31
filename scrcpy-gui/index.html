@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>How to mirror Android with a scrcpy GUI | AndroLaunch</title>
+    <meta
+      name="description"
+      content="Use AndroLaunch to mirror an Android phone on Mac or Windows. Choose a desktop build, connect over USB and troubleshoot a missing or slow mirror."
+    />
+    <link
+      rel="canonical"
+      href="https://aman-senpai.github.io/AndroLaunch/scrcpy-gui/"
+    />
+    <link rel="icon" href="../site/icon.png" />
+    <link rel="stylesheet" href="../site/style.css" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="How to mirror Android with a scrcpy GUI | AndroLaunch"
+    />
+    <meta
+      property="og:description"
+      content="Use AndroLaunch to mirror an Android phone on Mac or Windows. Choose a desktop build, connect over USB and troubleshoot a missing or slow mirror."
+    />
+    <meta
+      property="og:url"
+      content="https://aman-senpai.github.io/AndroLaunch/scrcpy-gui/"
+    />
+    <meta
+      property="og:image"
+      content="https://aman-senpai.github.io/AndroLaunch/site/share.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "How to mirror Android with a scrcpy GUI",
+        "url": "https://aman-senpai.github.io/AndroLaunch/scrcpy-gui/",
+        "description": "Use AndroLaunch to mirror an Android phone on Mac or Windows. Choose a desktop build, connect over USB and troubleshoot a missing or slow mirror.",
+        "image": "https://aman-senpai.github.io/AndroLaunch/site/desktop.webp",
+        "inLanguage": "en",
+        "about": {
+          "@type": "SoftwareApplication",
+          "name": "AndroLaunch",
+          "url": "https://aman-senpai.github.io/AndroLaunch/"
+        }
+      }
+    </script>
+  </head>
+  <body class="android">
+    <header>
+      <a class="brand" href="../"
+        ><img
+          src="../site/icon.png"
+          width="44"
+          height="44"
+          alt=""
+        />AndroLaunch</a
+      >
+      <nav>
+        <a href="../#tour">Features</a><a href="../#install">Install</a
+        ><a href="https://github.com/aman-senpai/AndroLaunch">GitHub ↗</a>
+      </nav>
+    </header>
+    <main>
+      <article class="guide">
+        <a class="label" href="../">← AndroLaunch / Setup guide</a>
+        <h1>How to mirror Android with a scrcpy GUI</h1>
+        <p>
+          Use AndroLaunch to mirror an Android phone on Mac or Windows. Choose a
+          desktop build, connect over USB and troubleshoot a missing or slow
+          mirror.
+        </p>
+        <img
+          src="../site/desktop.webp"
+          width="1500"
+          height="938"
+          alt="AndroLaunch showing multiple mirrored Android windows on a Mac"
+        />
+        <h2>When to use a GUI</h2>
+        <p>
+          <a href="https://github.com/Genymobile/scrcpy">scrcpy</a> provides
+          Android screen mirroring and control. AndroLaunch gives you a device
+          picker, mirror settings and ADB tools for files and apps. Use scrcpy
+          directly if you already automate sessions from a terminal. Choose
+          AndroLaunch if you frequently switch phones or want a visual way to
+          adjust the session.
+        </p>
+        <h2>Choose the right desktop build</h2>
+        <p>
+          On macOS 15.3 or later, the published 0.3.9 Homebrew cask installs ADB
+          and scrcpy as dependencies. If you use the ZIP, check the tools in
+          Setup. Windows 10 or 11 x64 users can open Setup in version 0.4.0 to
+          detect installed tools. On KDE Plasma 6, use the
+          <a href="https://github.com/aman-senpai/AndroLaunch#readme"
+            >widget instructions</a
+          >. Features differ by platform.
+        </p>
+        <h2>Start with a USB cable</h2>
+        <p>
+          Use a data cable, unlock the phone and enable USB debugging in Android
+          Developer options. Verify the authorization prompt belongs to your own
+          computer before accepting. Select the phone in AndroLaunch, open the
+          mirror controls and start a session. Try scrolling the home screen
+          before changing any settings.
+        </p>
+        <h2>Diagnose a blank or slow mirror</h2>
+        <p>
+          If the device list is empty, check cable and authorization first. If
+          file transfers work but mirroring fails, check the scrcpy installation
+          and version. If only a particular app is blank, it may restrict screen
+          capture. For stutter, try a smaller maximum resolution and then a
+          lower frame rate. Change one setting at a time so you can tell what
+          helped.
+        </p>
+        <div class="actions">
+          <a class="primary" href="../#install">Get AndroLaunch ↓</a
+          ><a href="https://github.com/aman-senpai/AndroLaunch"
+            >Star on GitHub ↗</a
+          >
+        </div>
+      </article>
+      <section class="guides">
+        <h2>More guides</h2>
+        <a href="../wireless-adb/"
+          >Wireless ADB pairing and troubleshooting<span aria-hidden="true"
+            >↗</span
+          ></a
+        >
+      </section>
+    </main>
+    <footer>
+      <a href="../">AndroLaunch</a
+      ><a href="https://github.com/aman-senpai/AndroLaunch/issues"
+        >Report an issue ↗</a
+      >
+    </footer>
+  </body>
+</html>
