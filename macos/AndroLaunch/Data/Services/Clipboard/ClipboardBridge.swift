@@ -106,10 +106,10 @@ final class ClipboardBridge: ObservableObject {
             "Clipboard text may include sensitive data; sharing stays opt-in per device until AndroLaunch quits."
         let summary: String
         switch state.companionInstalled {
-        case true:
+        case .some(true):
             summary =
                 "AndroLaunch Comp is installed. Mac → Android text goes through it; Android → Mac uses the mirrored session."
-        case false:
+        case .some(false):
             summary =
                 "AndroLaunch Comp is not installed on this device, so Mac → Android clipboard delivery will not work. Install it from the Clipboard menu — no Play Store, no third-party app."
         case nil:
