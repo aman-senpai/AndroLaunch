@@ -116,8 +116,8 @@ rustc_for() {
     return 0
   fi
   step "Installing Rust toolchain $toolchain (needed for $arch slice)"
-  rustup toolchain install "$toolchain" >&2 \
-    || die "rustup toolchain install $toolchain failed (manual: rustup toolchain install $toolchain)"
+  rustup toolchain install "$toolchain" --profile minimal --force-non-host >&2 \
+    || die "rustup toolchain install $toolchain failed (manual: rustup toolchain install $toolchain --force-non-host)"
   [ -x "$candidate" ] || die "Rust toolchain $toolchain not found after install"
   printf '%s\n' "$candidate"
 }

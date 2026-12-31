@@ -15,7 +15,12 @@ jobs:
         with:
           persist-credentials: false
       - run: brew install cmake ninja meson pkgconf nasm
-      - run: rustup toolchain install stable-aarch64-apple-darwin stable-x86_64-apple-darwin --profile minimal
+      - name: Install Rust for both macOS architectures
+        run: |
+          rustup toolchain install stable-aarch64-apple-darwin --profile minimal
+          rustup toolchain install stable-x86_64-apple-darwin --profile minimal --force-non-host
+          rustup run stable-aarch64-apple-darwin rustc --version
+          rustup run stable-x86_64-apple-darwin rustc --version
       - uses: android-actions/setup-android@v3
       - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
       - run: scripts/build-macos.sh Release CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=-

@@ -133,7 +133,7 @@ scripts/fetch-bundled-tools.sh     # scrcpy-server + licenses
 
 x86_64 cross-builds on Apple Silicon use `clang -arch x86_64`; the adb build
 auto-installs the `stable-x86_64-apple-darwin` Rust toolchain when missing
-(manual equivalent: `rustup toolchain install stable-x86_64-apple-darwin`).
+(manual equivalent: `rustup toolchain install stable-x86_64-apple-darwin --profile minimal --force-non-host`).
 
 ## Build and verify
 
