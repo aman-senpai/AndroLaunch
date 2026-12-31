@@ -41,6 +41,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+command -v pkg-config >/dev/null 2>&1 || die "pkg-config not found (brew install pkgconf)"
 command -v meson >/dev/null 2>&1 || die "meson not found (brew install meson)"
 command -v ninja >/dev/null 2>&1 || die "ninja not found (brew install ninja)"
 
@@ -139,6 +140,9 @@ build_ffmpeg() {
   fi
   (
     cd "$src"
+    # Use only the pinned dav1d for this slice, even when Homebrew has a host copy.
+    export PKG_CONFIG_PATH="" PKG_CONFIG_LIBDIR="$dav1d_prefix/lib/pkgconfig"
+    pkg-config --print-errors --exists 'dav1d >= 1.0.0' || exit 1
     CC="$wrappers/cc-$arch" CXX="$wrappers/cxx-$arch" \
     ./configure "${config_args[@]}"
   ) > "$log" 2>&1 || { cat "$log" >&2; die "FFmpeg configure failed ($arch)"; }
