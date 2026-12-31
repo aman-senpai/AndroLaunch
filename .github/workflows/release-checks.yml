@@ -22,6 +22,8 @@ jobs:
           rustup run stable-aarch64-apple-darwin rustc --version
           rustup run stable-x86_64-apple-darwin rustc --version
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
       - run: scripts/build-macos.sh Release CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=-
       - run: scripts/test-macos-logic.sh
