@@ -11,7 +11,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 100
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: brew install cmake ninja meson pkgconf nasm
