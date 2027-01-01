@@ -159,7 +159,10 @@ adb shell am start -n com.senpai.androlaunch.companion/.MainActivity
 ```
 
 The Mac app ships the APK in its bundle (`Contents/Resources`) and installs it
-from the **Clipboard → Install AndroLaunch Comp** row.
+from the **Clipboard → Install AndroLaunch Comp** row. The v1.0.1 Mac release
+includes a production-signed companion. Android cannot update a debug build
+with this APK. Removing the old companion deletes its settings and grants.
+Review the [upgrade notes](https://github.com/aman-senpai/AndroLaunch/releases/tag/v1.0.1) first.
 
 Minimum supported Android version: **8.0 (API 26)**; `targetSdk 33` for now (see
 the foreground-service note in the plan before bumping).

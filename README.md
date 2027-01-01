@@ -58,7 +58,7 @@ The Mac ZIP includes the ADB and scrcpy engines. Separate command-line installat
 2. The app is ad hoc signed and not notarized by Apple. macOS may block the first launch.
 3. Connect your phone and approve USB debugging or pair over Wi-Fi. If Android reports a companion signature conflict, review the [upgrade notes](https://github.com/aman-senpai/AndroLaunch/releases/tag/v1.0.1) before removing the old companion. Removal deletes its settings and grants.
 
-Homebrew may offer an earlier version. Use `brew install --cask aman-senpai/apps/androlaunch`.
+To install the same Mac release with Homebrew, use `brew install --cask aman-senpai/apps/androlaunch`.
 
 The tap-qualified name is the reliable form. After adding the tap (`brew tap aman-senpai/apps`) the short `brew install --cask androlaunch` works too, but it fails with *"Cask androlaunch exists in multiple taps"* when this repository is also tapped under its old name — in that case run `brew untap aman-senpai/tap`.
 
@@ -153,7 +153,7 @@ Manage your device's core functions directly from your Mac menu bar:
 
 ### 🔌 Seamless Connectivity
 
-  * **Automatic Setup**: AndroLaunch automatically discovers ADB from common install locations (Homebrew, Android Studio) and manages the ADB daemon.
+  * **Built-in ADB**: The Mac app manages device connections with its bundled ADB engine. No separate platform-tools installation is required.
   * **Wireless Pairing**: Connect through Android's wireless-debugging QR or pairing-code flow.
   * **ADB Shell**: Open a dedicated terminal for the selected device to execute custom ADB commands directly.
 
