@@ -14,7 +14,7 @@
 
 ## Quick start
 
-**macOS 15.3+** · [Download ZIP](https://github.com/aman-senpai/AndroLaunch/releases/download/v0.3.9/v0.3.9-macos.zip) or use Homebrew
+**macOS 15.3+** · [Download ZIP](https://github.com/aman-senpai/AndroLaunch/releases/download/v1.0.1/v1.0.1-macos.zip) or use Homebrew
 
 ```sh
 brew install --cask aman-senpai/apps/androlaunch
@@ -25,7 +25,7 @@ brew install --cask aman-senpai/apps/androlaunch
 
 Connect your phone over USB, enable USB debugging and approve the computer on your phone. Pick the device in AndroLaunch to start mirroring. For wireless pairing, see the device setup steps below.
 
-The latest Windows installer is 0.4.0. The Mac ZIP is 0.3.9. Some features described below require a source build.
+The latest Windows installer is 0.4.0. The Mac ZIP is 1.0.1. Some features described below require a source build.
 
 If AndroLaunch helps you, [star the project](https://github.com/aman-senpai/AndroLaunch) or [tell us what could work better](https://github.com/aman-senpai/AndroLaunch/issues).
 
@@ -50,43 +50,19 @@ Platform capabilities differ; Windows capture/quick actions and the transfer que
 
 ## 🛠️ Setup: Get Started in Minutes
 
-The published v0.3.9 Mac build requires `adb` to communicate with Android devices. For screen mirroring features, `scrcpy` is also required.
+The Mac ZIP includes the ADB and scrcpy engines. Separate command-line installations are optional.
 
 ### macOS Installation
 
-Requires **macOS 15.3 (Sequoia) or later**.
+1. Download the [universal Mac ZIP](https://github.com/aman-senpai/AndroLaunch/releases/download/v1.0.1/v1.0.1-macos.zip) for macOS 15.3 or later. Verify it against the [checksums](https://github.com/aman-senpai/AndroLaunch/releases/download/v1.0.1/SHA256SUMS.txt), extract it and move AndroLaunch to Applications.
+2. The app is ad hoc signed and not notarized by Apple. macOS may block the first launch.
+3. Connect your phone and approve USB debugging or pair over Wi-Fi. If Android reports a companion signature conflict, review the [upgrade notes](https://github.com/aman-senpai/AndroLaunch/releases/tag/v1.0.1) before removing the old companion. Removal deletes its settings and grants.
 
-**Option A — Homebrew (recommended)**
-
-```bash
-brew install --cask aman-senpai/apps/androlaunch
-```
-
-This installs AndroLaunch.app to `/Applications`; dependencies (`adb` and `scrcpy`) are installed automatically if missing.
+Homebrew may offer an earlier version. Use `brew install --cask aman-senpai/apps/androlaunch`.
 
 The tap-qualified name is the reliable form. After adding the tap (`brew tap aman-senpai/apps`) the short `brew install --cask androlaunch` works too, but it fails with *"Cask androlaunch exists in multiple taps"* when this repository is also tapped under its old name — in that case run `brew untap aman-senpai/tap`.
 
 Homebrew 5+ asks you to trust a third-party tap the first time: accept the prompt, or run `brew trust aman-senpai/apps` (needed in scripts and on CI).
-
-> **Note**: the app is ad-hoc signed (not notarized), so macOS may refuse the first launch. Either right-click AndroLaunch in `/Applications` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/AndroLaunch.app`.
-
-**Option B — Manual download**
-
-1.  **Launch**: Download the [macOS v0.3.9 build](https://github.com/aman-senpai/AndroLaunch/releases/download/v0.3.9/v0.3.9-macos.zip), move AndroLaunch.app to Applications, and run. This remains the latest published macOS binary; v0.4.0 includes macOS source improvements but no newly built macOS application.
-
-2.  **Onboarding Wizard**: On first launch, AndroLaunch guides you through dependency setup with an interactive onboarding window:
-    - Automatically detects existing ADB and scrcpy installations
-    - Offers one-click **Install with Homebrew** for missing dependencies
-    - Shows real-time installation progress
-    - Lets you skip and configure later via Settings
-
-    > **Note**: Requires scrcpy v4.0+ for all features.
-
-3.  **Manual CLI Install** (optional): Prefer the terminal?
-    ```bash
-    brew install --cask android-platform-tools
-    brew install scrcpy
-    ```
 
 ### Windows Installation
 
@@ -372,7 +348,7 @@ Clipboard contents may contain passwords or other sensitive text. Enable sharing
 ./scripts/verify-milestone.sh
 ```
 
-The source candidate embeds ADB and the mirror engine as native libraries. It stages the pinned scrcpy server and the current Android companion before Xcode runs. The published downloads above still use their original dependencies.
+The macOS 1.0.1 build embeds ADB and the mirror engine as native libraries. It stages the pinned scrcpy server and the current Android companion before Xcode runs.
 
 Install Xcode, Android SDK platform 34 and build tools 34.0.0, JDK 17+, Rust with both Mac toolchains, CMake, Ninja, Meson, pkg-config, NASM, xz and GNU build tools. Set `ANDROID_HOME` to the SDK root. See [release verification](RELEASE.md) for signing and distribution.
 
